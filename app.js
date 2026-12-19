@@ -115,6 +115,8 @@
       purpose: "viewer", // viewer | converter
       files: [],
       loading: false,
+      downloading: false,
+      abortController: null,
       search: "",
       activeZipInstance: null,
       activeZipName: "",
@@ -682,6 +684,10 @@
 
   function requestDriveAuth(forceConsent = false) {
     if (!state.clientId) { openSettingsModal(); showToast("Google OAuth Client ID를 입력하세요."); return; }
+    if (forceConsent) {
+      state.scopes = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly";
+      state.tokenClient = null;
+    }
     if (!initTokenClient()) {
       setBanner("warn", "Google 로그인 스크립트(GIS)를 불러오지 못했습니다. 배포된 HTTPS 주소에서 접속 중인지 확인하세요.");
       return;
@@ -689,7 +695,177 @@
     state.tokenClient.requestAccessToken({ prompt: forceConsent ? "consent" : "" });
   }
 
-  // === v2: Google Drive 파일 브라우저 (.pdf / .zip + JSZip) ===
+  // === v2.2: Google Drive 파일 브라우저 (.pdf / .zip + 스트리밍 진행률 + 취소 + 명확한 오류 안내) ===
+  function formatMB(bytes) {
+    const n = Number(bytes) || 0;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function clearDriveBrowserError() {
+    const errEl = document.getElementById("driveBrowserError");
+    if (errEl) {
+      errEl.classList.add("hidden");
+      errEl.innerHTML = "";
+    }
+  }
+
+  function showDriveBrowserError(message, needsReauth = false) {
+    const errEl = document.getElementById("driveBrowserError");
+    if (errEl) {
+      errEl.classList.remove("hidden");
+      errEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
+        <span>${escHtml(message)}</span>
+        ${needsReauth ? `<button id="btnDriveBrowserReauth" class="btn btn-xs btn-primary">읽기 권한 포함 재연결</button>` : ""}
+      </div>`;
+      const reauthBtn = errEl.querySelector("#btnDriveBrowserReauth");
+      if (reauthBtn) {
+        reauthBtn.addEventListener("click", () => requestDriveAuth(true));
+      }
+    }
+    const statusEl = document.getElementById("driveBrowserStatus");
+    if (statusEl) statusEl.textContent = `오류: ${message}`;
+    state.converter.statusText = `오류: ${message}`;
+    const convStatus = document.getElementById("convStatusText");
+    if (convStatus) convStatus.textContent = state.converter.statusText;
+  }
+
+  function updateDriveDownloadProgress(labelText, pct) {
+    const panel = document.getElementById("driveDownloadPanel");
+    const lbl = document.getElementById("driveDownloadLabel");
+    const bar = document.getElementById("driveDownloadBar");
+    if (panel) panel.classList.remove("hidden");
+    if (lbl) lbl.textContent = labelText;
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
+    state.converter.statusText = labelText;
+    const convStatus = document.getElementById("convStatusText");
+    if (convStatus) convStatus.textContent = labelText;
+  }
+
+  function hideDriveDownloadProgress() {
+    const panel = document.getElementById("driveDownloadPanel");
+    if (panel) panel.classList.add("hidden");
+  }
+
+  function classifyDriveError(err) {
+    const status = err && err.status;
+    const msg = (err && err.message) || String(err || "알 수 없는 오류");
+    if (err && err.name === "AbortError") {
+      return { aborted: true, needsReauth: false, message: "다운로드가 취소되었습니다." };
+    }
+    if (status === 401 || status === 403 || msg === "AUTH_EXPIRED" || msg === "AUTH_REQUIRED" || /DRIVE_HTTP_40[13]/.test(msg)) {
+      return {
+        aborted: false,
+        needsReauth: true,
+        message: "Google Drive 읽기 권한이 부족하거나 토큰이 만료됐습니다. [읽기 권한 포함 재연결]을 눌러주세요."
+      };
+    }
+    return {
+      aborted: false,
+      needsReauth: false,
+      message: `파일 불러오기 오류 (${msg})`
+    };
+  }
+
+  function cancelActiveDriveDownload() {
+    if (state.driveBrowser.abortController) {
+      try { state.driveBrowser.abortController.abort(); } catch (e) { /* ignore */ }
+      state.driveBrowser.abortController = null;
+    }
+    state.driveBrowser.downloading = false;
+    hideDriveDownloadProgress();
+    const statusEl = document.getElementById("driveBrowserStatus");
+    if (statusEl) statusEl.textContent = "다운로드가 취소되었습니다.";
+  }
+
+  async function downloadDriveFileWithProgress(fileId, fileName, totalSizeHint, onProgress) {
+    if (!state.accessToken) {
+      const err = new Error("AUTH_REQUIRED");
+      err.status = 401;
+      throw err;
+    }
+    if (state.driveBrowser.abortController) {
+      try { state.driveBrowser.abortController.abort(); } catch (e) { /* ignore */ }
+    }
+    const controller = new AbortController();
+    state.driveBrowser.abortController = controller;
+    state.driveBrowser.downloading = true;
+
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${state.accessToken}` },
+        signal: controller.signal
+      });
+
+      if (res.status === 401 || res.status === 403) {
+        const body = await res.text().catch(() => "");
+        if (res.status === 401) state.accessToken = null;
+        const err = new Error(`DRIVE_HTTP_${res.status}: ${body.slice(0, 180)}`);
+        err.status = res.status;
+        throw err;
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        const err = new Error(`DRIVE_HTTP_${res.status}: ${body.slice(0, 180)}`);
+        err.status = res.status;
+        throw err;
+      }
+
+      const headerLen = Number(res.headers && res.headers.get ? res.headers.get("content-length") : 0) || 0;
+      const totalBytes = headerLen > 0 ? headerLen : (Number(totalSizeHint) || 0);
+
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        let lastUi = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            chunks.push(value);
+            received += value.byteLength;
+            const now = Date.now();
+            if (now - lastUi >= 80) {
+              lastUi = now;
+              const pct = totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 0;
+              const label = totalBytes > 0
+                ? `${fileName}: ${formatMB(received)} / ${formatMB(totalBytes)} (${pct}%)`
+                : `${fileName}: ${formatMB(received)} 다운로드 중...`;
+              if (onProgress) onProgress(label, pct, received, totalBytes);
+            }
+          }
+        }
+
+        const out = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        if (onProgress) {
+          const finalTotal = totalBytes > 0 ? totalBytes : received;
+          onProgress(`${fileName}: ${formatMB(received)} / ${formatMB(finalTotal)} (100%)`, 100, received, finalTotal);
+        }
+        return out;
+      }
+
+      // Fallback for environments without ReadableStream getReader()
+      const buf = await res.arrayBuffer();
+      const out = new Uint8Array(buf);
+      if (onProgress) {
+        onProgress(`${fileName}: ${formatMB(out.byteLength)} / ${formatMB(out.byteLength)} (100%)`, 100, out.byteLength, out.byteLength);
+      }
+      return out;
+    } finally {
+      if (state.driveBrowser.abortController === controller) {
+        state.driveBrowser.abortController = null;
+      }
+      state.driveBrowser.downloading = false;
+    }
+  }
+
   async function openDriveBrowser(purpose) {
     state.driveBrowser.purpose = purpose || "viewer";
     const titleEl = document.getElementById("driveBrowserTitle");
@@ -701,6 +877,8 @@
       titleEl.textContent = `${SUBJECT_LABELS[state.activeSubject]} — 드라이브 PDF 연결`;
       noteEl.innerHTML = `기존 Google Drive의 <code>.pdf</code>를 선택하면 <code>settings.json</code>에 <code>fileId</code>가 자동 저장되어 다음 접속 때 바로 열립니다.`;
     }
+    clearDriveBrowserError();
+    hideDriveDownloadProgress();
     document.getElementById("zipEntryPanel").classList.add("hidden");
     openModal("modalDriveBrowser");
     if (!state.accessToken) {
@@ -714,18 +892,20 @@
   async function fetchDrivePdfZipList() {
     const statusEl = document.getElementById("driveBrowserStatus");
     const listEl = document.getElementById("driveBrowserList");
+    clearDriveBrowserError();
     statusEl.textContent = "Drive에서 .pdf / .zip 파일 목록 조회 중...";
     listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;">불러오는 중...</div>`;
     try {
       const q = "(mimeType = 'application/pdf' or mimeType = 'application/zip' or mimeType = 'application/x-zip-compressed' or name contains '.zip' or name contains '.pdf') and trashed = false";
-      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=80`;
+      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=80`;
       const res = await driveFetch(url);
       const data = await res.json();
       state.driveBrowser.files = Array.isArray(data.files) ? data.files : [];
       renderDriveBrowserList();
     } catch (e) {
-      statusEl.textContent = `조회 오류: ${e.message}`;
-      listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;"><code>drive.readonly</code> 권한으로 다시 로그인하거나 네트워크를 확인하세요.</div>`;
+      const info = classifyDriveError(e);
+      showDriveBrowserError(info.message, info.needsReauth);
+      listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;">목록을 불러오지 못했습니다. 위 안내의 재연결 버튼 또는 네트워크를 확인하세요.</div>`;
     }
   }
 
@@ -740,7 +920,7 @@
       return;
     }
     listEl.innerHTML = items.map((f) => {
-      const isZip = f.name.toLowerCase().endsWith(".zip") || f.mimeType.includes("zip");
+      const isZip = f.name.toLowerCase().endsWith(".zip") || (f.mimeType || "").includes("zip");
       const dateStr = f.modifiedTime ? f.modifiedTime.slice(0, 10) : "-";
       return `<div class="drive-file-row">
         <div class="drive-file-info">
@@ -762,17 +942,23 @@
         const isZip = btn.dataset.pickZip === "1";
         const size = Number(btn.dataset.pickSize) || 0;
         if (isZip) handleOpenDriveZip(fileId, name, size);
-        else handlePickDrivePdf(fileId, name);
+        else handlePickDrivePdf(fileId, name, size);
       });
     });
   }
 
-  async function handlePickDrivePdf(fileId, fileName) {
+  async function handlePickDrivePdf(fileId, fileName, sizeBytes = 0) {
+    clearDriveBrowserError();
+    const statusEl = document.getElementById("driveBrowserStatus");
+    if (statusEl) statusEl.textContent = `${fileName} 다운로드 시작...`;
+    updateDriveDownloadProgress(`${fileName}: 0.0 MB / ${formatMB(sizeBytes)} (0%)`, 0);
+
     try {
-      showToast(`${fileName} 다운로드 중 (메모리)...`);
-      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-      const buf = await res.arrayBuffer();
-      const bytes = new Uint8Array(buf);
+      const bytes = await downloadDriveFileWithProgress(fileId, fileName, sizeBytes, (label, pct) => {
+        updateDriveDownloadProgress(label, pct);
+        if (statusEl) statusEl.textContent = label;
+      });
+      hideDriveDownloadProgress();
       closeModal("modalDriveBrowser");
 
       if (state.driveBrowser.purpose === "converter") {
@@ -793,22 +979,33 @@
         if (window.innerWidth < 900) switchMobilePane("panePdf");
       }
     } catch (e) {
-      showToast("PDF 열기 실패: " + e.message);
+      hideDriveDownloadProgress();
+      const info = classifyDriveError(e);
+      if (info.aborted) {
+        if (statusEl) statusEl.textContent = info.message;
+        showToast(info.message);
+        return;
+      }
+      showDriveBrowserError(info.message, info.needsReauth);
+      showToast(info.message);
     }
   }
 
-  async function handleOpenDriveZip(fileId, fileName, sizeBytes) {
+  async function handleOpenDriveZip(fileId, fileName, sizeBytes = 0) {
+    clearDriveBrowserError();
     if (!window.JSZip) {
-      showToast("JSZip 라이브러리를 불러오지 못했습니다.");
+      showDriveBrowserError("JSZip 라이브러리를 불러오지 못했습니다. 페이지를 새로고침하거나 네트워크 상태를 확인하세요.", false);
       return;
     }
     const zipPanel = document.getElementById("zipEntryPanel");
     const zipTitle = document.getElementById("zipEntryTitle");
     const zipWarn = document.getElementById("zipEntryWarn");
     const zipList = document.getElementById("zipEntryList");
+    const statusEl = document.getElementById("driveBrowserStatus");
+
     zipPanel.classList.remove("hidden");
-    zipTitle.textContent = `📦 ${fileName} 분석 중...`;
-    zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">Google Drive에서 ZIP을 메모리로 불러오는 중입니다... (${formatBytes(sizeBytes)})</div>`;
+    zipTitle.textContent = `📦 ${fileName} 다운로드 중...`;
+    zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">Google Drive에서 ZIP을 스트리밍으로 불러오는 중입니다... (${formatBytes(sizeBytes)})</div>`;
 
     const isBig = sizeBytes > 300 * 1024 * 1024;
     if (isBig) {
@@ -818,10 +1015,20 @@
       zipWarn.classList.add("hidden");
     }
 
+    updateDriveDownloadProgress(`${fileName}: 0.0 MB / ${formatMB(sizeBytes)} (0%)`, 0);
+
     try {
-      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-      const buf = await res.arrayBuffer();
-      const zip = await window.JSZip.loadAsync(buf);
+      const u8Zip = await downloadDriveFileWithProgress(fileId, fileName, sizeBytes, (label, pct) => {
+        updateDriveDownloadProgress(label, pct);
+        zipTitle.textContent = `📦 ${label}`;
+        if (statusEl) statusEl.textContent = label;
+      });
+
+      zipTitle.textContent = `📦 ${fileName} 압축 목록 분석 중...`;
+      updateDriveDownloadProgress(`${fileName}: ZIP 목록 분석 중...`, 100);
+      const zip = await window.JSZip.loadAsync(u8Zip);
+      hideDriveDownloadProgress();
+
       state.driveBrowser.activeZipInstance = zip;
       state.driveBrowser.activeZipName = fileName;
       state.driveBrowser.activeZipSize = sizeBytes;
@@ -834,6 +1041,7 @@
       });
 
       zipTitle.textContent = `📦 ${fileName} 내 PDF (${pdfEntries.length}개)`;
+      if (statusEl) statusEl.textContent = `${fileName} 분석 완료 (PDF ${pdfEntries.length}개)`;
       if (pdfEntries.length === 0) {
         zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">ZIP 내부에 PDF 파일이 없습니다.</div>`;
         return;
@@ -856,9 +1064,10 @@
           const item = pdfEntries[Number(btn.dataset.zipIdx)];
           const act = btn.dataset.zipAct;
           try {
-            showToast(`${item.path} 압축 해제 중...`);
+            updateDriveDownloadProgress(`${item.path} 압축 해제 중...`, 50);
             const u8 = await item.entry.async("uint8array");
             const baseName = item.path.split("/").pop();
+            hideDriveDownloadProgress();
             closeModal("modalDriveBrowser");
             if (act === "converter") {
               await loadConverterPdfFromBytes(u8, baseName, "");
@@ -871,19 +1080,39 @@
               if (window.innerWidth < 900) switchMobilePane("panePdf");
             }
           } catch (err) {
+            hideDriveDownloadProgress();
+            showDriveBrowserError("ZIP 내부 PDF 추출 실패: " + err.message, false);
             showToast("ZIP 내부 PDF 추출 실패: " + err.message);
           }
         });
       });
     } catch (e) {
+      hideDriveDownloadProgress();
+      const info = classifyDriveError(e);
+      if (info.aborted) {
+        zipTitle.textContent = `📦 ${fileName} 다운로드 취소됨`;
+        zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">다운로드가 취소되었습니다.</div>`;
+        showToast(info.message);
+        return;
+      }
       zipTitle.textContent = `📦 ${fileName} 열기 실패`;
-      zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">오류: ${escHtml(e.message)}</div>`;
+      zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">오류: ${escHtml(info.message)}</div>`;
+      showDriveBrowserError(info.message, info.needsReauth);
     }
   }
 
-  // === v2: 법필문 I OCR PDF → questions_labor1.json 변환기 ===
+  // === v2.2: 법필문 I OCR PDF → questions_labor1.json 변환기 ===
   async function loadConverterPdfFromBytes(bytes, fileName, sourceFileId = "") {
-    if (!window.pdfjsLib) { showToast("PDF.js 로드 실패"); return; }
+    if (!window.pdfjsLib) {
+      const msg = "PDF.js 라이브러리를 불러오지 못했습니다.";
+      state.converter.statusText = `오류: ${msg}`;
+      showToast(msg);
+      return;
+    }
+    if (window.pdfjsLib.GlobalWorkerOptions && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+    }
     if (state.converter.doc) {
       try { await state.converter.doc.destroy(); } catch (e) { /* ignore */ }
     }
@@ -1950,6 +2179,8 @@
     document.getElementById("btnRefreshDriveFiles").addEventListener("click", fetchDrivePdfZipList);
     document.getElementById("driveSearchInput").addEventListener("input", renderDriveBrowserList);
     document.getElementById("btnCloseZipPanel").addEventListener("click", () => document.getElementById("zipEntryPanel").classList.add("hidden"));
+    const cancelDlBtn = document.getElementById("btnCancelDriveDownload");
+    if (cancelDlBtn) cancelDlBtn.addEventListener("click", cancelActiveDriveDownload);
 
     document.getElementById("btnParseAndImport").addEventListener("click", () => {
       try {
@@ -2024,7 +2255,7 @@
     } else {
       setBanner(
         "info",
-        "<strong>v2.1 준비 완료:</strong> <code>config.js</code>에 OAuth 클라이언트 ID가 기본 내장되었습니다. 상단 <strong>Drive 연결</strong>을 누르면 기존 Drive 기록과 <code>.pdf</code>/<code>.zip</code> 파일에 바로 접근할 수 있습니다.",
+        "<strong>v2.2 준비 완료:</strong> <code>config.js</code>에 OAuth 클라이언트 ID가 기본 내장되었습니다. 상단 <strong>Drive 연결</strong>을 누르면 기존 Drive 기록과 <code>.pdf</code>/<code>.zip</code> 파일에 바로 접근할 수 있습니다.",
         [
           { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
           { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
