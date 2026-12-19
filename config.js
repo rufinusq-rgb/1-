@@ -7,7 +7,7 @@
  */
 window.APP_CONFIG = {
   // 예: "123456789012-abcdefghijklmnopqrstuvwxyz.apps.googleusercontent.com"
-  GOOGLE_CLIENT_ID: "",
+  GOOGLE_CLIENT_ID: "224428141720-v1r224ikgc9to43deh6hbo763gebn2gj.apps.googleusercontent.com",
 
   // 기본 Google Drive 동기화 폴더명 (고정 정규 폴더)
   DRIVE_FOLDER_NAME: "CPLA_1차_학습앱",
