@@ -25,5 +25,5 @@ window.APP_CONFIG = {
   DEFAULT_DAILY_TARGET: 20,
 
   // 앱 버전
-  APP_VERSION: "2.0.0-option-b-drive-only"
+  APP_VERSION: "2.1.0-option-b-drive-only"
 };

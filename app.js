@@ -80,10 +80,10 @@
     },
 
     questions: {
-      labor1: cloneDeep(window.SEED_QUESTIONS.labor1 || []),
-      civil: cloneDeep(window.SEED_QUESTIONS.civil || []),
-      social: cloneDeep(window.SEED_QUESTIONS.social || []),
-      mgmt: cloneDeep(window.SEED_QUESTIONS.mgmt || [])
+      labor1: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.labor1) || []),
+      civil: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.civil) || []),
+      social: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.social) || []),
+      mgmt: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.mgmt) || [])
     },
 
     progress: {
@@ -215,11 +215,13 @@
   }
 
   function getSubjectToc(subjectId) {
-    const base = cloneDeep(window.TOC_DATA[subjectId]);
+    const tocSource = (window.TOC_DATA && window.TOC_DATA[subjectId]) || { chapters: [] };
+    const base = cloneDeep(tocSource);
+    if (!Array.isArray(base.chapters)) base.chapters = [];
     const extras = (state.settings.customTocAdditions && state.settings.customTocAdditions[subjectId]) || [];
     extras.forEach((item) => {
       const ch = base.chapters.find((c) => c.id === item.chapterId);
-      if (ch) ch.themes.push({ id: item.id, code: item.code, title: item.title, page: item.page });
+      if (ch && Array.isArray(ch.themes)) ch.themes.push({ id: item.id, code: item.code, title: item.title, page: item.page });
     });
     return base;
   }
@@ -1190,21 +1192,38 @@
   }
 
   function bindConverterEvents(root) {
-    root.querySelector("#btnConvBrowseDrive").addEventListener("click", () => openDriveBrowser("converter"));
-    root.querySelector("#btnConvStart").addEventListener("click", runConverterExtraction);
-    root.querySelector("#btnConvPause").addEventListener("click", () => {
+    const bind = (sel, evt, fn) => { const node = root.querySelector(sel); if (node) node.addEventListener(evt, fn); };
+    bind("#btnConvBrowseDrive", "click", () => openDriveBrowser("converter"));
+    bind("#btnConvStart", "click", runConverterExtraction);
+    bind("#btnConvPause", "click", () => {
       state.converter.paused = !state.converter.paused;
       renderStudyPane();
     });
-    root.querySelector("#btnConvCancel").addEventListener("click", () => {
+    bind("#btnConvCancel", "click", () => {
       state.converter.cancelled = true;
     });
-    root.querySelector("#btnConvSaveDrive").addEventListener("click", saveConverterToDrive);
-    root.querySelector("#convYellowSens").addEventListener("input", (e) => {
-      state.converter.yellowThreshold = Number(e.target.value);
-      document.getElementById("convYellowSensVal").textContent = e.target.value;
+    bind("#btnConvSaveDrive", "click", saveConverterToDrive);
+    bind("#convStartPage", "change", (e) => {
+      state.converter.startPage = Math.max(1, Number(e.target.value) || 1);
     });
-    root.querySelector("#convOnlyInstructor").addEventListener("change", (e) => {
+    bind("#convEndPage", "change", (e) => {
+      state.converter.endPage = Math.max(state.converter.startPage || 1, Number(e.target.value) || 1);
+    });
+    bind("#convOffset", "change", (e) => {
+      state.converter.offset = Number(e.target.value) || 0;
+    });
+    bind("#convUseAnnot", "change", (e) => {
+      state.converter.useAnnotCheck = !!e.target.checked;
+    });
+    bind("#convUsePixel", "change", (e) => {
+      state.converter.usePixelCheck = !!e.target.checked;
+    });
+    bind("#convYellowSens", "input", (e) => {
+      state.converter.yellowThreshold = Number(e.target.value);
+      const valEl = document.getElementById("convYellowSensVal");
+      if (valEl) valEl.textContent = e.target.value;
+    });
+    bind("#convOnlyInstructor", "change", (e) => {
       state.converter.onlyInstructor = e.target.checked;
       renderStudyPane();
     });
@@ -1890,9 +1909,22 @@
       state.questions[sid].forEach((q) => rows.push([q.statement, q.answer, q.explanation || "", q.page || ""].map((v) => `"${String(v).replace(/"/g, '""')}"`)));
       downloadFile(`questions_${sid}.csv`, rows.map((r) => r.join(",")).join("\n"), "text/csv;charset=utf-8");
     });
-    document.querySelectorAll(".mode-tab").forEach((btn) => btn.addEventListener("click", () => {
-      state.activeMode = btn.dataset.mode; rebuildQuizQueue(true); renderStudyPane();
-    }));
+    const modeTabsBar = document.getElementById("modeTabs");
+    if (modeTabsBar) {
+      modeTabsBar.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest(".mode-tab") : null;
+        if (!btn || !btn.dataset || !btn.dataset.mode) return;
+        state.activeMode = btn.dataset.mode;
+        if (state.activeMode !== "converter" && state.activeMode !== "dashboard") rebuildQuizQueue(true);
+        renderStudyPane();
+      });
+    } else {
+      document.querySelectorAll(".mode-tab").forEach((btn) => btn.addEventListener("click", () => {
+        state.activeMode = btn.dataset.mode;
+        if (state.activeMode !== "converter" && state.activeMode !== "dashboard") rebuildQuizQueue(true);
+        renderStudyPane();
+      }));
+    }
     document.querySelectorAll(".mobile-nav-btn").forEach((btn) => btn.addEventListener("click", () => switchMobilePane(btn.dataset.mobilePane)));
     document.querySelectorAll("[data-close]").forEach((btn) => btn.addEventListener("click", () => closeModal(btn.dataset.close)));
 
@@ -1980,14 +2012,25 @@
     bindGlobalEvents();
     rebuildQuizQueue(true);
     renderAll();
-    setBanner(
-      "info",
-      "<strong>v2 준비 완료:</strong> <code>config.js</code>에 OAuth 클라이언트 ID가 기본 내장되었습니다. 상단 <strong>Drive 연결</strong>을 누르면 기존 Drive 기록과 <code>.pdf</code>/<code>.zip</code> 파일에 바로 접근할 수 있습니다.",
-      [
-        { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
-        { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
-      ]
-    );
+    if (!window.TOC_DATA || !window.SEED_QUESTIONS) {
+      setBanner(
+        "warn",
+        "<strong>알림:</strong> <code>data/toc-labor1.js</code>를 불러오지 못했습니다. GitHub 저장소에 <code>data/</code> 폴더 구조를 그대로 업로드했는지 확인하세요. (<strong>드라이브 변환기</strong>와 <strong>Drive 연결</strong>은 정상 동작합니다.)",
+        [
+          { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
+          { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
+        ]
+      );
+    } else {
+      setBanner(
+        "info",
+        "<strong>v2.1 준비 완료:</strong> <code>config.js</code>에 OAuth 클라이언트 ID가 기본 내장되었습니다. 상단 <strong>Drive 연결</strong>을 누르면 기존 Drive 기록과 <code>.pdf</code>/<code>.zip</code> 파일에 바로 접근할 수 있습니다.",
+        [
+          { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
+          { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
+        ]
+      );
+    }
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
