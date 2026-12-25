@@ -69,7 +69,7 @@ const pvSeg=()=>`<div style="margin-top:8px">${seg('pv',[[0,'큰 글씨로'],[1,
 const note=(b,o={})=>+P.pv&&!o.ed&&!o.q?pageNote(b,o):im(RG[b].map(([p,i])=>{const P=TI[p][i],hl=o.q?.hp?o.q.hp.some(h=>h[0]==p&&h[1]==i):o.q&&P.k!='h'&&!P.g&&P.y1/1626>=o.q.y[0]-.004&&P.y/1626<=o.q.y[1]+.004;return para(p,i,{...o,hl})}).join(''));
 /* 빈칸 하나만 보기(고르기 보기용) */
 const chipIm=b=>`<span class="im one" style="--i:url(u/${UC.id}/p/h${b.f[0][0]}.${XT})">${b.f.map(f=>{const w=TI[f[0]][f[1]].w[f[2]];return`<span class="w" style="--x:${f[3]-3};--y:${w[1]};--w:${f[4]-f[3]+6};--h:${w[3]};--d:${w[4]}"></span>`}).join('')}</span>`;
-const stem=n=>im(para(...QI[n])+(typeof QS!='undefined'&&QS[n]?`<div class="qs">${para(...QS[n])}</div>`:'')),exIm=n=>EI[n]?im(para(...EI[n])):'<p style="font-size:15px">개념서 날개 문제라 해설이 따로 없습니다. 아래 버튼에서 해당 부분을 확인하세요.</p>';
+const L2=x=>Array.isArray(x[0])?x:[x],hit=(q,v)=>q.mc?q.a.includes(v):v==q.a,stem=n=>im(para(...QI[n])+(typeof QS!='undefined'&&QS[n]?`<div class="qs">${L2(QS[n]).map(x=>para(...x)).join('')}</div>`:'')),exIm=n=>EI[n]?im(para(...EI[n])+(typeof ES!='undefined'&&ES[n]?ES[n].map(x=>para(...x)).join(''):'')):'<p style="font-size:15px">개념서 날개 문제라 해설이 따로 없습니다. 아래 버튼에서 해당 부분을 확인하세요.</p>';
 /* ---- 교재 그림 ---- */
 function crop(p,y0,y1,o={}){const[W,H]=GEO.size[p],od=+p.slice(1)%2,x0=o.x0??(p[0]=='s'?(od?.05:.12):/[la]/.test(p[0])?.06:.05),x1=o.x1??(p[0]=='s'?.98:.95),w=x1-x0,h=y1-y0;
  return`<div class="crop" style="aspect-ratio:${w*W}/${h*H}"><img loading="lazy" alt="교재 ${p.slice(1)}쪽" src="u/${UC.id}/p/${UC.same&&!UC.an.includes(p)?'h'+p:p}.${XT}" style="width:${100/w}%;left:${-x0/w*100}%;top:${-y0/h*100}%">${o.band?`<span class="band" style="left:5%;width:92%;top:${(o.band[0]-y0)/h*100}%;height:${(o.band[1]-o.band[0])/h*100}%"></span>`:''}</div>`}
@@ -131,9 +131,10 @@ const CORE=Object.values(BI).filter(b=>b.t!='b'),known=()=>CORE.filter(b=>{const
 /* 헷갈리는 짝: 보기로 함께 내놓음 */
 const DX=Object.fromEntries(Object.entries(UC.dx).map(([k,v])=>[nzt(k),v.split('|').map(nzt)]));
 const UQ=(()=>{const m=new Map;for(const b of CORE)if('rk'.includes(b.t)&&!m.has(nzt(b.tx)))m.set(nzt(b.tx),b);return m})();
-function opts(b){const k=nzt(b.tx),o=[],ok=x=>x&&nzt(x.tx)!=k&&!o.includes(x);for(const d of DX[k]||[]){const x=UQ.get(d);if(ok(x))o.push(x)}
- const n=k.length||4,pool=shuf([...UQ.values()].filter(x=>{const t=nzt(x.tx);return ok(x)&&!t.includes(k)&&!k.includes(t)&&!(b.b.startsWith('b32')&&x.b.startsWith('b32'))&&!(x.b==b.b&&x.t=='r')}));const dg=/\d/.test(k);pool.sort((x,y)=>(dg?(/\d/.test(x.tx)?0:9)-(/\d/.test(y.tx)?0:9):0)+Math.abs(nzt(x.tx).length-n)-Math.abs(nzt(y.tx).length-n));
- const ty=x=>TI[x.f[0][0]][x.f[0][1]].k+x.bd,sm=pool.filter(x=>ty(x)==ty(b)&&Math.abs(nzt(x.tx).length-n)<=4),pl=sm.length>=3-o.length?sm:pool;for(const x of shuf(pl.slice(0,9)))if(o.length<3)o.push(x);return shuf([b,...o.slice(0,3)])}
+const nzo=x=>nzt(x)||x;
+function opts(b){const k=nzo(b.tx),o=[],ok=x=>x&&nzo(x.tx)!=k&&!o.includes(x);for(const d of DX[k]||[]){const x=UQ.get(d);if(ok(x))o.push(x)}
+ const n=k.length||4,pool=shuf([...UQ.values()].filter(x=>{const t=nzo(x.tx);return ok(x)&&!t.includes(k)&&!k.includes(t)&&!(b.b.startsWith('b32')&&x.b.startsWith('b32'))&&!(x.b==b.b&&x.t=='r')}));const dg=/\d/.test(k);pool.sort((x,y)=>(dg?(/\d/.test(x.tx)?0:9)-(/\d/.test(y.tx)?0:9):0)+Math.abs(nzo(x.tx).length-n)-Math.abs(nzo(y.tx).length-n));
+ const ty=x=>TI[x.f[0][0]][x.f[0][1]].k+x.bd,sm=pool.filter(x=>ty(x)==ty(b)&&Math.abs(nzo(x.tx).length-n)<=4),pl=sm.length>=3-o.length?sm:pool;for(const x of shuf(pl.slice(0,9)))if(o.length<3)o.push(x);return shuf([b,...o.slice(0,3)])}
 /* ---- 소리로 읽기: 클로드 목소리(tts), 없으면 기기 목소리. 교재 글자층(TX)을 읽는다 ---- */
 const RD={ok:false,on:false,L:[],i:0,run:0,pause:false,t:null,bad:false,dev:typeof speechSynthesis!='undefined'&&typeof SpeechSynthesisUtterance!='undefined'};RD.ok=RD.dev;
 (async()=>{try{RD.t=await window.claude?.use?.('tts')}catch(e){}if(RD.t){try{RD.t.onLine(x=>{if(RD.on&&x.id!=null){const k=RD.L.findIndex(l=>l.id==x.id);if(k>=0){RD.i=k;RDm(1)}}})}catch(e){}if(!RD.ok){RD.ok=true;if(!ED&&!ad&&!DK)draw(true)}}})();
@@ -194,11 +195,11 @@ const srcs=q=>`<button class="chip" data-r='{"k":"b","b":"${q.b}","n":${q.n}}'>$
 const trap=n=>UC.trap.includes(n);
 const nmT=q=>q.nm?`<span class="tag" style="color:var(--st)">노무 ${q.nm}</span>`:'';
 const freq=q=>q.f>=5?`<span class="tag" style="color:var(--ng)">빈출 ${q.f}회</span>`+nmT(q):`<span class="tag s">${q.f?q.f+'회':UC.sub=='노동법'?'창작':'모의'}</span>`+nmT(q);
-function quiz(z){if(z.i>=z.q.length)return res(z);const q=by(z.q[z.i]),r=rec(q.n),a=open,g=a==q.a,w=W(q.n);
+function quiz(z){if(z.i>=z.q.length)return res(z);const q=by(z.q[z.i]),r=rec(q.n),a=open,g=hit(q,a),w=W(q.n);
  main(`<div class="pn"><div class="row">${freq(q)}${a&&trap(q.n)?'<span class="tag trap">함정</span>':''}${r[1]&&!a?`<span class="hot">${r[1]}번 틀림</span>`:''}<span class="sp"></span>${CB>1?`<span class="cb">${CB}연속</span>`:''}<span class="s">${z.i+1}/${z.q.length}</span></div><div class="stem" data-q="${q.n}">${stem(q.n)}</div>
  ${a?`<div class="ans ${g?'':'bad'}"><b>${g?'맞았습니다':'틀렸습니다'} · 정답 ${q.a}</b>${exIm(q.n)}</div><div class="row" style="margin-top:12px">${srcs(q)}</div>${g?`<div class="row" style="margin-top:12px"><button class="chip" data-a="addw" aria-pressed="${!!w?.on}">${w?.on?'오답노트에 있음':'오답노트에 넣기'}</button></div>`:`<p class="s" style="margin-top:14px">오답노트에 넣었습니다</p>`}`:''}</div>`,
- a?go1('nq','다음 문제'):`<div class="ox"><button data-o="O">O</button><button data-o="X">X</button></div>`)}
-function answer(v){const z=ad||S.sess,q=by(z.q[z.i]),r=[...rec(q.n)],g=v==q.a,w=W(q.n);open=v;g?r[0]++:r[1]++;r[2]=g?1:0;r[3]=Date.now();if(!g)r[4]=1;let gr=0;
+ a?go1('nq','다음 문제'):q.mc?`<div class="ox mc">${[...'①②③④⑤'].map(v=>`<button data-o="${v}">${v}</button>`).join('')}</div>`:`<div class="ox"><button data-o="O">O</button><button data-o="X">X</button></div>`)}
+function answer(v){const z=ad||S.sess,q=by(z.q[z.i]),r=[...rec(q.n)],g=hit(q,v),w=W(q.n);open=v;g?r[0]++:r[1]++;r[2]=g?1:0;r[3]=Date.now();if(!g)r[4]=1;let gr=0;
  if(!g){setW(q.n,{on:1,ok:0,sid:z.id,done:0});CB=0}else{CB++;if(w?.on&&w.sid!=z.id){const k=(w.ok||0)+1;gr=k>=2;setW(q.n,{ok:k,sid:z.id,on:gr?0:1,done:gr?1:0});if(gr)r[5]=0}}
  S.q[q.n]=r;g?z.r++:z.w++;if(!g&&z.ws&&!z.ws.includes(q.n))z.ws.push(q.n);if(!g&&z.rep)z.q.push(q.n);keepQ();save();side();quiz(z);
  if(!g){snd('ng');buzz(60)}else if(gr){snd('grad');buzz([20,40,20]);toast('오답 졸업!')}else if(CB%5==0){snd('combo');buzz([15,30,15]);toast(CB+'문제 연속 정답')}else{snd('ok',CB);buzz(15)}
@@ -311,7 +312,7 @@ document.addEventListener('click',e=>{const t=e.target;
 document.addEventListener('change',e=>{const d=e.target.dataset;if(e.target.id=='wr'){P.wr=e.target.value;ui();OPN.clear();return draw()}if(d.g){const I=dms().filter(x=>x.g==d.g).map(x=>x.id);P.chk=P.chk.filter(x=>!I.includes(x));if(e.target.checked)P.chk.push(...I);P.range=P.chk.length?'chk':'all';ui();side()}if(d.e){const[id,i]=d.e.split(':');upd(id,o=>o.L[i].c=e.target.value.trim());side()}});
 document.addEventListener('input',e=>{const n=e.target.dataset.m;if(n){setW(+n,{memo:e.target.value.slice(0,500)});save()}});
 function nq(){$('#toast').hidden=true;(ad||S.sess).i++;open=null;ref(null);if(!ad)save();draw()}
-document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName))return;if(e.key=='Escape')return ref(null);if(e.ctrlKey||e.metaKey||DK||!(ad||V.k=='step'))return;const z=ad;if(!z||!z.q||z.i>=z.q.length||!$('.stem'))return;const v={o:'O',x:'X','ㅐ':'O','ㅌ':'X'}[e.key.toLowerCase()];if(v&&!open)answer(v);else if(e.key=='Enter'&&open){e.preventDefault();nq()}});
+document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName))return;if(e.key=='Escape')return ref(null);if(e.ctrlKey||e.metaKey||DK||!(ad||V.k=='step'))return;const z=ad;if(!z||!z.q||z.i>=z.q.length||!$('.stem'))return;const v={o:'O',x:'X','ㅐ':'O','ㅌ':'X'}[e.key.toLowerCase()];if(v&&!open&&!by(z.q[z.i]).mc)answer(v);else if(e.key=='Enter'&&open){e.preventDefault();nq()}});
 let lw=mob();addEventListener('resize',()=>{if(lw!=mob()){lw=mob();side()}});
 if(!mine('n').length){let k=0;for(const n of PATH)if(n.q.length&&n.q.every(q=>S.q[q]))S.mine['n:'+n.id]={k:'n',st:0,n:1,sq:++k,ts:1}}
 window.toastX=toast;window.redrawX=()=>{if(V.k=='home')draw(true)};
