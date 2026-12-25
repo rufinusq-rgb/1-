@@ -1,341 +1,90 @@
 <!DOCTYPE html>
-<html lang="ko">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>공인노무사 1차 4과목 통합 학습 v2.2 (Drive API 전용)</title>
-  <link rel="stylesheet" href="styles.css?v=2.2.0" />
-  <!-- Google Identity Services (OAuth 2.0 Token Client) -->
-  <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <!-- PDF.js (Active Subject Only) -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <!-- JSZip (Drive ZIP 내부 PDF 직접 추출용) -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-</head>
-<body>
-  <div class="app-shell">
-    <!-- Top Header -->
-    <header class="top-header">
-      <div class="brand">
-        <div class="brand-mark">노무</div>
-        <div class="brand-title">CPLA 1차 4과목 통합 학습 <span class="muted" style="font-size:11px;">v2.2</span></div>
-        <span class="brand-badge">Drive 전용 · 저장소 0</span>
-      </div>
-      <div class="header-actions">
-        <div id="syncStatusPill" class="sync-pill" title="Google Drive 동기화 상태">
-          <span class="dot"></span>
-          <span id="syncStatusText">연결 대기</span>
-        </div>
-        <button id="btnManualSave" class="btn btn-sm" disabled title="변경사항 즉시 Drive 저장">지금 저장</button>
-        <button id="btnDriveConnect" class="btn btn-primary btn-sm">Drive 연결</button>
-        <button id="btnOpenSettings" class="btn btn-sm hide-mobile">설정</button>
-        <button id="btnOpenGuide" class="btn btn-ghost btn-sm hide-mobile">연결 가이드</button>
-      </div>
-    </header>
-
-    <!-- Global Status / Anti-Wipe Error Banner -->
-    <div id="globalBanner" class="status-banner hidden">
-      <div id="globalBannerMsg"></div>
-      <div id="globalBannerActions" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
-    </div>
-
-    <!-- Subject Tabs -->
-    <nav class="subject-bar" aria-label="과목 선택">
-      <div id="subjectTabs" class="subject-tabs"></div>
-      <div class="subject-bar-right">
-        <button id="btnToggleToc" class="btn btn-xs hide-mobile">목차 접기</button>
-        <button id="btnOpenImport" class="btn btn-xs">+ 문제 등록/가져오기</button>
-        <button id="btnExportJson" class="btn btn-xs hide-mobile">JSON 내보내기</button>
-        <button id="btnOpenSettingsMobile" class="btn btn-xs hide-desktop">설정</button>
-      </div>
-    </nav>
-
-    <!-- Main 3-Pane Responsive Workspace -->
-    <main id="workspace" class="workspace">
-      <!-- Left Pane: TOC Sidebar -->
-      <aside id="paneToc" class="pane pane-toc">
-        <div class="pane-head">
-          <span id="tocPaneTitle" class="pane-title">교재 목차</span>
-          <button id="btnAddTocUnit" class="btn btn-xs">+ 단원 추가</button>
-        </div>
-        <div id="tocContainer" class="pane-scroll"></div>
-      </aside>
-
-      <!-- Center Pane: Quiz / Wrong Notes / Dashboard / Drive Converter -->
-      <section id="paneStudy" class="pane pane-study mobile-active">
-        <div class="pane-head">
-          <div class="mode-tabs" id="modeTabs">
-            <button class="mode-tab active" data-mode="daily">오늘의 20문제</button>
-            <button class="mode-tab" data-mode="rapid">O/X 빠른 회전</button>
-            <button class="mode-tab" data-mode="wrong">자주 틀린 문제</button>
-            <button class="mode-tab" data-mode="dashboard">정답률 대시보드</button>
-            <button class="mode-tab" data-mode="converter">드라이브 변환기</button>
-          </div>
-          <span id="hydrationBadge" class="chip">대기</span>
-        </div>
-        <div id="studyContainer" class="pane-scroll"></div>
-      </section>
-
-      <!-- Right Pane: Active Subject PDF Viewer -->
-      <section id="panePdf" class="pane pane-pdf">
-        <div class="pdf-toolbar">
-          <span id="pdfFileLabel" class="pane-title" style="max-width:130px;">PDF 미연결</span>
-          <button id="btnPdfPrev" class="btn btn-xs" disabled>◀</button>
-          <span class="muted" style="font-size:12px;">PDF</span>
-          <input id="pdfPageInput" class="pdf-input-sm" type="number" min="1" value="1" disabled />
-          <span id="pdfTotalPages" class="muted" style="font-size:12px;">/ -</span>
-          <button id="btnPdfNext" class="btn btn-xs" disabled>▶</button>
-          <span class="muted" style="font-size:12px;margin-left:4px;">오프셋</span>
-          <input id="pdfOffsetInput" class="pdf-input-sm" type="number" value="0" title="PDF 페이지 = 인쇄 쪽수 + 오프셋" />
-          <button id="btnPdfZoomOut" class="btn btn-xs" disabled>-</button>
-          <span id="pdfZoomLabel" class="muted" style="font-size:12px;">100%</span>
-          <button id="btnPdfZoomIn" class="btn btn-xs" disabled>+</button>
-          <button id="btnPdfBrowseDrive" class="btn btn-xs btn-primary" style="margin-left:auto;">드라이브에서 PDF 선택</button>
-          <button id="btnPdfUploadDrive" class="btn btn-xs" disabled title="현재 메모리의 PDF를 Google Drive 앱 폴더에 저장">앱 폴더 연결</button>
-          <label class="btn btn-xs" style="cursor:pointer;" title="선택 사항: PC/기기 파일 직접 열기">
-            기기 파일
-            <input id="pdfLocalFileInput" type="file" accept="application/pdf" class="hidden" />
-          </label>
-        </div>
-        <div class="pdf-search-bar">
-          <input id="pdfSearchInput" type="text" placeholder="현재 PDF 텍스트 검색 (키워드 입력 후 Enter)" />
-          <button id="btnPdfSearch" class="btn btn-sm" disabled>검색</button>
-        </div>
-        <div id="pdfSearchResults" class="pdf-results hidden"></div>
-        <div id="pdfViewport" class="pdf-viewport">
-          <div class="pdf-empty">
-            <h3>현재 과목 PDF가 연결되지 않았습니다</h3>
-            <p>PC 다운로드 없이 Google Drive의 기존 <strong>.pdf</strong> 또는 <strong>.zip(Flexcil 백업 등)</strong> 내부 PDF를 바로 연결할 수 있습니다.</p>
-            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
-              <button id="btnPdfBrowseDriveEmpty" class="btn btn-primary btn-sm">드라이브에서 PDF 선택</button>
-              <label class="btn btn-sm" style="cursor:pointer;">
-                기기 파일 열기
-                <input id="pdfLocalFileInputEmpty" type="file" accept="application/pdf" class="hidden" />
-              </label>
-            </div>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <!-- Mobile Bottom Navigation (<900px) -->
-    <nav class="mobile-nav" aria-label="모바일 화면 전환">
-      <button class="mobile-nav-btn active" data-mobile-pane="paneStudy">
-        <span class="ico">✓</span><span>퀴즈·변환기</span>
-      </button>
-      <button class="mobile-nav-btn" data-mobile-pane="panePdf">
-        <span class="ico">📄</span><span>교재 PDF</span>
-      </button>
-      <button class="mobile-nav-btn" data-mobile-pane="paneToc">
-        <span class="ico">☰</span><span>목차·대시보드</span>
-      </button>
-    </nav>
-  </div>
-
-  <!-- Drive File Browser Modal (.pdf / .zip in memory) -->
-  <div id="modalDriveBrowser" class="modal-backdrop hidden">
-    <div class="modal" style="max-width:680px;">
-      <div class="modal-head">
-        <h2 id="driveBrowserTitle">Google Drive 파일 선택 (.pdf / .zip)</h2>
-        <button class="btn btn-ghost btn-sm" data-close="modalDriveBrowser">닫기</button>
-      </div>
-      <div class="modal-body">
-        <div id="driveBrowserTargetNote" class="status-banner info" style="border-radius:10px;margin-bottom:10px;padding:8px 10px;font-size:12.5px;"></div>
-        <div class="converter-row" style="margin-bottom:10px;">
-          <input id="driveSearchInput" type="text" placeholder="파일명 검색 (예: Flexcil, 이름없는 노트, 법필문)" style="flex:1;min-width:180px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:9px;" />
-          <button id="btnRefreshDriveFiles" class="btn btn-sm">목록 새로고침</button>
-        </div>
-        <div id="driveBrowserStatus" class="muted" style="font-size:12px;margin-bottom:6px;"></div>
-        <div id="driveDownloadPanel" class="hidden" style="margin-bottom:10px;padding:10px 12px;background:var(--surface-alt);border:1px solid var(--border-strong);border-radius:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-            <span id="driveDownloadLabel" style="font-size:12.5px;font-weight:600;">다운로드 준비 중...</span>
-            <button id="btnCancelDriveDownload" class="btn btn-xs btn-danger">다운로드 취소</button>
-          </div>
-          <div class="progress-track"><div id="driveDownloadBar" class="progress-fill" style="width:0%"></div></div>
-        </div>
-        <div id="driveBrowserError" class="status-banner error hidden" style="border-radius:10px;margin-bottom:10px;padding:9px 11px;font-size:12.5px;"></div>
-        <div id="driveBrowserList" style="border:1px solid var(--border);border-radius:12px;overflow:hidden;max-height:320px;overflow-y:auto;"></div>
-        <div id="zipEntryPanel" class="hidden" style="margin-top:12px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <strong id="zipEntryTitle" style="font-size:13px;">ZIP 내부 PDF 목록</strong>
-            <button id="btnCloseZipPanel" class="btn btn-xs">목록 닫기</button>
-          </div>
-          <div id="zipEntryWarn" class="warn-pill hidden"></div>
-          <div id="zipEntryList" style="border:1px solid var(--border);border-radius:12px;overflow:hidden;max-height:240px;overflow-y:auto;"></div>
-        </div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn" data-close="modalDriveBrowser">닫기</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Settings Modal -->
-  <div id="modalSettings" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-head">
-        <h2>초기 설정 & Google Drive 연동 (v2)</h2>
-        <button class="btn btn-ghost btn-sm" data-close="modalSettings">닫기</button>
-      </div>
-      <div class="modal-body">
-        <div class="status-banner info" style="border-radius:10px;margin-bottom:12px;">
-          <div><strong>ZERO 브라우저 저장소 정책:</strong> 모든 학습 기록·문제·설정은 Google Drive <code>CPLA_1차_학습앱/</code> 폴더에만 저장됩니다.</div>
-        </div>
-        <div class="field">
-          <label for="inputClientId">Google OAuth 2.0 Client ID (config.js 기본 내장됨)</label>
-          <input id="inputClientId" type="text" placeholder="224428141720-xxxx.apps.googleusercontent.com" />
-        </div>
-        <div class="field">
-          <label for="inputDailyTarget">과목별 일일 목표 문제 수</label>
-          <input id="inputDailyTarget" type="number" min="5" max="100" value="20" />
-        </div>
-        <div class="field">
-          <label>현재 과목 Drive PDF 연결 정보</label>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input id="inputSubjectPdfId" type="text" placeholder="Drive PDF fileId (예: 1AbC...)" style="flex:1;min-width:180px;" />
-            <input id="inputSubjectPdfName" type="text" placeholder="표시 파일명" style="width:160px;" />
-          </div>
-          <div class="field-hint"><code>드라이브에서 PDF 선택</code> 버튼으로 연결하면 자동으로 <code>fileId</code>가 저장됩니다.</div>
-        </div>
-        <div class="field">
-          <label for="inputScopeSelect">OAuth 권한 범위</label>
-          <select id="inputScopeSelect">
-            <option value="https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly">drive.file + drive.readonly (기본 v2 · 기존 Drive PDF/ZIP 직접 읽기)</option>
-            <option value="https://www.googleapis.com/auth/drive.file">drive.file (최소 권한 · 앱 생성 파일만 접근)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>백업 복구 (backups/ 폴더)</label>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <button id="btnListBackups" class="btn btn-sm">백업 목록 불러오기</button>
-            <span id="backupStatusText" class="muted" style="font-size:12px;">Drive 연결 후 확인 가능</span>
-          </div>
-          <div id="backupListBox" style="margin-top:8px;"></div>
-        </div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn" data-close="modalSettings">취소</button>
-        <button id="btnSaveSettingsModal" class="btn btn-primary">설정 적용 & Drive 연결</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Import / OCR Paste Modal -->
-  <div id="modalImport" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-head">
-        <h2>문제 일괄 등록 (OCR 붙여넣기 / JSON / CSV)</h2>
-        <button class="btn btn-ghost btn-sm" data-close="modalImport">닫기</button>
-      </div>
-      <div class="modal-body">
-        <div class="field">
-          <label for="importThemeSelect">기본 단원 (Theme)</label>
-          <select id="importThemeSelect"></select>
-        </div>
-        <div class="field">
-          <label for="importDefaultPage">기본 인쇄 쪽수</label>
-          <input id="importDefaultPage" type="number" min="1" value="88" />
-        </div>
-        <div class="field">
-          <label for="importRawText">텍스트 붙여넣기</label>
-          <textarea id="importRawText" placeholder="한 줄에 한 문제씩 입력하세요. 예:
-근로기준법은 상시 5인 이상 사업장에 원칙적으로 적용된다. [O] | 제11조 기본 원칙
-해고의 서면통지는 훈시규정에 불과하다. [X] | 제27조 효력요건"></textarea>
-          <div class="field-hint">지원 형식: <code>문장 [O] | 해설</code>, <code>문장 (X)</code>, 탭/CSV, JSON 배열.</div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <label class="btn btn-sm" style="cursor:pointer;">
-            파일 불러오기 (.json/.csv/.txt)
-            <input id="importFileInput" type="file" accept=".json,.csv,.txt" class="hidden" />
-          </label>
-          <button id="btnExportCsv" class="btn btn-sm">현재 과목 CSV 내보내기</button>
-        </div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn" data-close="modalImport">닫기</button>
-        <button id="btnParseAndImport" class="btn btn-primary">현재 과목에 추가</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Add TOC Unit Modal -->
-  <div id="modalAddToc" class="modal-backdrop hidden">
-    <div class="modal" style="max-width:440px;">
-      <div class="modal-head">
-        <h2>단원 추가</h2>
-        <button class="btn btn-ghost btn-sm" data-close="modalAddToc">닫기</button>
-      </div>
-      <div class="modal-body">
-        <div class="field">
-          <label for="tocAddChapterSelect">챕터 선택</label>
-          <select id="tocAddChapterSelect"></select>
-        </div>
-        <div class="field">
-          <label for="tocAddCode">코드 (예: Theme 6)</label>
-          <input id="tocAddCode" type="text" placeholder="Theme 6" />
-        </div>
-        <div class="field">
-          <label for="tocAddTitle">단원명</label>
-          <input id="tocAddTitle" type="text" placeholder="예: 근로시간 및 휴게" />
-        </div>
-        <div class="field">
-          <label for="tocAddPage">인쇄 쪽수</label>
-          <input id="tocAddPage" type="number" min="1" value="1" />
-        </div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn" data-close="modalAddToc">취소</button>
-        <button id="btnConfirmAddToc" class="btn btn-primary">추가</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Conflict Resolution Modal (Anti-Wipe) -->
-  <div id="modalConflict" class="modal-backdrop hidden">
-    <div class="modal" style="max-width:480px;">
-      <div class="modal-head">
-        <h2>⚠️ 원격 저장 충돌 감지 (데이터 보호)</h2>
-      </div>
-      <div class="modal-body">
-        <p id="conflictMessage" style="margin-top:0;"></p>
-        <div id="conflictDetail" class="code-box"></div>
-      </div>
-      <div class="modal-foot">
-        <button id="btnConflictPullRemote" class="btn btn-primary">드라이브 최신 기록 불러오기</button>
-        <button id="btnConflictOverwrite" class="btn btn-danger">현재 내용으로 덮어쓰기(백업 후)</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Setup Guide Modal -->
-  <div id="modalGuide" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-head">
-        <h2>Google Drive v2 연결 및 GitHub 업데이트 가이드</h2>
-        <button class="btn btn-ghost btn-sm" data-close="modalGuide">닫기</button>
-      </div>
-      <div class="modal-body">
-        <h3 style="margin:0 0 6px;font-size:14px;">1) v2 핵심 변경사항 (PC 다운로드 0)</h3>
-        <ul style="margin:0 0 10px;padding-left:20px;">
-          <li><code>config.js</code>에 OAuth 클라이언트 ID와 <code>drive.readonly</code> 권한이 기본 내장되어 있습니다.</li>
-          <li><strong>드라이브 변환기</strong> 탭에서 Google Drive의 <code>.pdf</code> 및 <code>.zip</code>(Flexcil 백업 등)을 메모리로 직접 열어 OCR 텍스트 추출 + 노란 형광펜(강사풀이) 감지를 수행합니다.</li>
-          <li>추출 결과는 기존 <code>questions_labor1.json</code>과 자동 병합되어(수동 수정·정답·진도 보존) Drive에 바로 저장됩니다.</li>
-        </ul>
-        <h3 style="margin:0 0 6px;font-size:14px;">2) GitHub Pages 업데이트 (<code>rufinusq-rgb/1-</code>)</h3>
-        <p style="margin:0 0 10px;"><code>cpla-drive-study-app-v2.zip</code> 압축 해제 파일들을 저장소 <code>rufinusq-rgb/1-</code>에 덮어쓰기 업로드하면 1~2분 뒤 v2로 반영됩니다.</p>
-        <h3 style="margin:0 0 6px;font-size:14px;">3) 대용량 ZIP 주의</h3>
-        <p style="margin:0 0 10px;">300MB가 넘는 ZIP 파일은 모바일보다 PC 브라우저 탭에서 더 안정적으로 해제됩니다.</p>
-      </div>
-      <div class="modal-foot">
-        <button class="btn btn-primary" data-close="modalGuide">확인</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast"></div>
-
-  <script src="config.js?v=2.2.0"></script>
-  <script src="data/toc-labor1.js?v=2.2.0"></script>
-  <script src="app.js?v=2.2.0"></script>
-</body>
-</html>
+<html lang="ko"><head><meta charset="utf-8"><title>노무사 1차 회독</title>
+<meta name="theme-color" content="#f3f4f6"><meta name="mobile-web-app-capable" content="yes"><meta name="robots" content="noindex"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:light dark;--ink:light-dark(#1d2430,#e6e9ef);--ink2:light-dark(#4a5466,#b4bbc8);--ink3:light-dark(#667082,#929bab);--paper:light-dark(#f3f4f6,#14171d);--panel:light-dark(#fff,#1c2028);--line:light-dark(#d9dce3,#2e3440);--well:light-dark(#e7e9ee,#262b34);--acc:light-dark(#9b1c2c,#e0606f);--accs:light-dark(#f6e3e5,#3a1f24);--on:light-dark(#fff,#1a0d10);--ok:light-dark(#1f7a4d,#5cc28d);--oks:light-dark(#e1f2e8,#173326);--ng:light-dark(#b3261e,#ef7a70);--ngs:light-dark(#fbe4e2,#3a1d1b);--st:light-dark(#5b35b0,#b79bf5);--sts:light-dark(#efe8ff,#2a2140);--dm:light-dark(#0a5fa8,#8fd3ff);--dms:rgba(56,168,255,.13);--hl:light-dark(#fff0a8,#4d4312)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}[hidden]{display:none!important}html,body{height:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 "IBM Plex Sans KR","Malgun Gothic",sans-serif;word-break:keep-all;overflow-wrap:anywhere;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit}button{cursor:pointer;touch-action:manipulation}button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+h1,h2,h3,p{margin:0}h2{font-size:21px;line-height:1.35}
+.tb{border:1px solid var(--line);background:var(--panel);padding:9px 14px;border-radius:12px;min-height:44px;white-space:nowrap;transition:transform .08s}.tb:active,.nd:active,.chip:active,.ox button:active{transform:scale(.96)}.tb:disabled{opacity:.4}
+.tb.pri{background:var(--acc);border-color:var(--acc);color:var(--on);font-weight:600}.tb[aria-pressed=true]{border-color:var(--acc);color:var(--acc);background:var(--accs)}
+.chip{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:5px 13px;font-size:14px;min-height:38px;transition:transform .08s}.chip[aria-pressed=true]{border-color:var(--acc);color:var(--acc);background:var(--accs)}
+.seg{display:flex;background:var(--well);border-radius:10px;padding:3px;gap:2px}.seg button{flex:1;border:0;background:none;padding:7px 9px;border-radius:8px;font-size:14px;color:var(--ink2);white-space:nowrap;min-height:38px}.seg button[aria-pressed=true]{background:var(--panel);color:var(--ink);font-weight:600;box-shadow:0 1px 3px #0002}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.s{color:var(--ink3);font-size:14px}.sp{flex:1}
+</style></head><body>
+<style>
+#app{display:grid;grid-template-rows:auto minmax(0,1fr) auto;height:100%}
+#top{display:flex;align-items:center;gap:8px;background:var(--panel);border-bottom:1px solid var(--line);padding:6px 12px}#top h1{font-size:16px;font-weight:700;white-space:nowrap}
+#pg{flex:1;display:grid;gap:3px;font-size:12px;color:var(--ink3);max-width:360px}#pg div{height:7px;border-radius:4px;background:var(--line);overflow:hidden}#pg div b{display:block;height:100%;background:var(--ok);transition:width .4s}
+#so{border:0;background:none;width:44px;height:44px;display:grid;place-items:center;padding:0;color:var(--ink2)}svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+#body{display:grid;grid-template-columns:320px minmax(0,1fr);min-height:0}#body.ref{grid-template-columns:300px minmax(0,1fr) minmax(0,.9fr)}
+#side{background:var(--panel);border-right:1px solid var(--line);display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}#side>.seg{margin:10px 12px 8px}#tree{overflow:auto;padding:0 10px 40px}
+#mid{display:grid;grid-template-rows:minmax(0,1fr) auto auto;min-height:0}main{overflow:auto;padding:16px 16px 40px;overscroll-behavior:contain}main>*{max-width:760px;margin-inline:auto}
+#dock{background:var(--panel);border-top:1px solid var(--line);padding:10px 16px}#dock>*{max-width:760px;margin-inline:auto}#dock .tb{flex:1;min-height:52px;font-size:17px}
+#nav{display:none}#ref{overflow:auto;border-left:1px solid var(--line);background:var(--panel);padding:10px 16px 40px;overscroll-behavior:contain}#ref .hd{display:flex;gap:6px;align-items:center;position:sticky;top:-10px;background:var(--panel);padding:8px 0;z-index:3}#veil{display:none}
+@media(max-width:1099px){#body.ref{grid-template-columns:300px minmax(0,1fr)}#ref{position:fixed;left:0;right:0;bottom:0;max-height:78%;z-index:12;border:0;border-radius:18px 18px 0 0;box-shadow:0 -12px 40px #0007;animation:up .18s ease-out}#veil.on{display:block;position:fixed;inset:0;background:#0007;z-index:11}@keyframes up{from{transform:translateY(40%)}}}
+@media(max-width:760px){.pc{display:none!important}#body,#body.ref{grid-template-columns:minmax(0,1fr)}#side{display:none;border:0}#side>.seg{display:none}#body.sd #side{display:grid;grid-template-rows:minmax(0,1fr)}#body.sd #mid{display:none}#tree{padding:10px 14px 30px}
+#nav{display:grid;grid-template-columns:repeat(5,1fr);background:var(--panel);border-top:1px solid var(--line)}#nav button{border:0;background:none;min-height:56px;font-size:12px;color:var(--ink3);display:grid;justify-items:center;align-content:center;gap:1px;position:relative;padding:4px 0}#nav button[aria-current=true]{color:var(--acc);font-weight:700}#nav em{position:absolute;top:4px;left:55%;background:var(--ng);color:var(--on);font-style:normal;font-size:11px;min-width:18px;line-height:18px;border-radius:9px;padding:0 4px;font-weight:700}main{padding:14px 12px 30px}#dock{padding:8px 12px}}
+/* 목차 */
+.t0{color:var(--ink3);font-size:14px;display:flex;gap:8px;padding:6px}.t0 span:last-child{margin-left:auto;white-space:nowrap}
+.nd{display:flex;width:100%;border:0;background:none;text-align:left;gap:6px;align-items:center;padding:8px 6px;border-radius:8px;min-height:44px}.nd.on{background:var(--accs)}.nd>span:first-child{flex:0 1 auto}.nd>.g:first-child{flex:1}.nd.t1{margin:12px 0 2px;border-left:4px solid #4fb06c;padding-left:10px;font-weight:700;background:var(--well);border-radius:0 8px 8px 0}.l2{font-weight:600}.l3{padding-left:20px;color:var(--ink2)}.nd .c{margin-left:auto;flex:none;font-size:13px;color:var(--ink3)}.nd .c b{color:var(--ng)}.nd .c.ok{color:var(--ok);font-weight:700}
+.hot{color:var(--ng);font-size:13px;flex:none;font-weight:600}.on1{color:var(--ink3);font-size:13px;flex:none}details{border-top:1px solid var(--line);margin-top:12px;padding-top:6px}details details{border:0;margin:0}summary{padding:9px 6px;cursor:pointer;color:var(--ink2)}
+/* 필기: 글자 */
+.pn{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-top:12px}.pn h3{font-size:18px;display:flex;gap:8px;align-items:baseline}.lab{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink3);margin-top:10px}.lab b{color:var(--ink);font-weight:600}
+.nt p{font-size:17px;line-height:1.75;margin:4px 0;padding:2px 4px 2px 1.4em;text-indent:-1.2em;border-radius:6px;color:var(--ink2)}.nt p b{color:var(--ink);font-weight:600}.nt .i0{font-weight:700;color:var(--dm);text-indent:0;padding-left:4px;margin-top:12px}.nt .ih{font-weight:600;text-indent:0;padding:3px 10px;background:var(--well);color:var(--ink);font-size:15px;margin-top:10px}.nt .i2{padding-left:2.5em}.nt .in{color:var(--st);font-size:15px;text-indent:-1em}.nt .hl{background:var(--hl);color:var(--ink)}.nt .rd,.nt .rd b{color:var(--ng);font-weight:600}
+.bk{border:0;border-radius:6px;padding:1px 6px;background:#7b4fd6;color:transparent;min-height:30px;text-indent:0;font-weight:600;line-height:1.5;text-align:left}.bk.me{background:#f07ba3}.bk.o{background:var(--sts);color:var(--ink)}.bk.me.o{background:#f07ba344}
+.bx{display:inline-block;border:1.5px solid currentColor;border-radius:4px;font-size:.78em;line-height:1.25;padding:0 4px;font-weight:700;text-indent:0}.bx.x{color:var(--ng)}.bx.y{color:var(--ok)}.bx.v{color:var(--ng);border-radius:99px;border-width:1px}
+.edit .nt [data-w]{border-bottom:2px dotted var(--ink3);cursor:pointer}.edit .nt [data-w].me{background:#f07ba366;border-color:#f07ba3}.edit .nt [data-ch]{cursor:pointer;padding:3px 0}.edit .nt [data-ch].me{background:#38a8ff;color:#fff;border-radius:4px}
+.crop{position:relative;overflow:hidden;background:#fff;box-shadow:0 0 0 1px var(--line);margin:4px 1px 6px}.crop img{position:absolute;display:block;max-width:none;user-select:none}.zoom{overflow-x:auto;padding:1px}.big .crop{width:170%}@media(max-width:600px){.zoom .crop{width:135%}.big .crop{width:230%}}.band{position:absolute;background:#ffd84a;mix-blend-mode:multiply;opacity:.55;pointer-events:none}
+.bar{display:flex;gap:6px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none}.bar .chip{flex:none}
+.pgt{display:flex;justify-content:space-between;gap:6px;white-space:nowrap}.sv{color:var(--ink3)}.sv.ok{color:var(--ok)}.sv.loc,.sv.no{color:var(--ng);font-weight:600}
+#app[hidden]{display:none!important}#sv2{border:0;background:none;padding:6px 0;margin:-6px 0;font:inherit;cursor:pointer}#sv2.loc{color:var(--ink3);font-weight:400}.cpb{display:grid;gap:8px;margin:12px 0 4px}#wel{max-width:480px;margin:0 auto;padding:48px 20px;display:grid;gap:16px;height:auto;overflow:visible}#wel h1{font-size:24px;margin:0}
+/* 학습 지도 */
+.nx{border:2px solid var(--acc)}.nx h2{font-size:20px}.gp{padding:4px 12px}.gh{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;text-align:left;min-height:52px;padding:4px}.gh svg{width:20px;height:20px;flex:none}.gh .s,.gh .hot{white-space:nowrap}
+.rg{width:30px;height:30px;flex:none!important;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:14px;font-weight:700;color:var(--on)}.rg.d{background:var(--ok);border-color:var(--ok)}.rg.h{border-color:var(--ok);background:linear-gradient(90deg,var(--ok) 50%,transparent 50%)}.rg.x{border-style:dashed}.mp{gap:10px;padding:9px 4px}.mp.now{background:var(--accs)}.mp .g{line-height:1.45}
+/* 교재 쪽 그대로 */
+.pv{overflow-x:auto;margin:6px -8px;background:#fff;border-radius:6px;box-shadow:0 0 0 1px var(--line)}.pvi{position:relative;overflow:hidden;width:calc(100%*var(--pz,1))}.pvi img{position:absolute;display:block;max-width:none}.pz{position:absolute;border-radius:4px}.pz.now{background:#ffd84a66}.pv .bl::after{inset:-3px 0}
+/* 소리로 읽기 */
+#rdbar{background:var(--accs);border-top:1px solid var(--line);padding:6px 12px;display:flex;gap:6px;align-items:center}#rdbar .sp{text-align:center}.rdb{display:inline-flex;align-items:center;gap:5px;color:var(--acc);border-color:var(--acc)}.rdb svg{width:18px;height:18px}h2+.rdb{margin-top:8px}.pg.now{background:var(--hl)}
+/* 교재 원본 글씨 */
+.im{--u:calc(var(--z,1)*.5px);margin:6px 0}.pg{line-height:0;font-size:0;margin:7px 0;border-radius:6px;padding-right:2px}.w{display:inline-block;position:relative;width:calc(var(--w)*var(--u)*var(--f,1));height:calc(var(--h)*var(--u)*var(--f,1));vertical-align:calc(var(--d)*var(--u)*var(--f,1)*-1);margin:3px 0;text-indent:0}
+.w::before{content:"";position:absolute;inset:0;background-image:var(--i);background-repeat:no-repeat;background-size:calc(2300*var(--u)*var(--f,1)) auto;background-position:calc(var(--x)*var(--u)*var(--f,1)*-1) calc(var(--y)*var(--u)*var(--f,1)*-1);mix-blend-mode:multiply}
+.pg.ch{background:light-dark(#e6e9f6,#262c3d);padding-top:3px;padding-bottom:3px;margin:12px 0 4px;border-left:3px solid #5b7fbf}.pg.ct{border-left:3px solid var(--line);margin:0;padding-top:4px;padding-bottom:4px;border-radius:0}.pg.hl{background:var(--hl)}
+.bl{position:absolute;top:0;bottom:0;border:0;padding:0;border-radius:3px;background:#b9a6ee;cursor:pointer}.bl::after{content:"";position:absolute;inset:-5px 0}.br{background:#f0948b}.bb{background:#a8cfb4}.bo,.bc{background:#8fbdf0}.bm{background:#f3a0bd}.bu{background:#a6d3a0}.bp{background:#c9cdd8}
+.bl.wk{box-shadow:inset 0 -3px var(--ng)}.bl.cur{background:#ffb020;animation:cur 1.1s infinite alternate}@keyframes cur{to{background:#ffd27a}}.bl.op{background:#7b4fd61f}.br.op{background:#f0948b2e}.bb.op{background:#3a9b5a22}.bl.op.g{background:#2f9e5a30}.bl.op.n,.bl.op.h{background:#e2483a38}
+.lb{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin-top:10px}.lb b{display:block;height:100%;background:var(--ok);transition:width .3s}
+.op4{display:grid;grid-template-columns:1fr 1fr;gap:8px}.op4 button{border:1.5px solid var(--line);background:light-dark(#fff,#222732);border-radius:12px;min-height:56px;padding:6px 8px;transition:transform .08s}.op4 button:active{transform:scale(.97)}.op4 .y,.ox .y{border-color:var(--ok)!important;background:var(--oks)!important}.op4 .n,.ox .n{border-color:var(--ng)!important;background:var(--ngs)!important}.im.one .w{margin:3px 2.5px}.im.one{display:block;margin:0;line-height:0;font-size:0;pointer-events:none}.ox.sm button{height:60px;font-size:30px}
+#dock .tb.o{border-color:var(--ok);color:var(--ok);font-weight:600}#dock .tb.x{border-color:var(--ng);color:var(--ng);font-weight:600}.trap{color:var(--ng);font-weight:700}#fz{min-width:44px;font-weight:700}.wseg .seg button{padding:7px 4px}.edit .im .w{outline:1px dashed var(--ink3);outline-offset:-1px;cursor:pointer}.edit .im .w.me{background:#f07ba388}.lw .q{margin:2px 0 10px 12px;padding:0}.ans .im{margin-bottom:0}details summary{color:var(--ink2)}main details{border:0;margin-top:6px;padding:0}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .w::before{filter:invert(1) hue-rotate(180deg);mix-blend-mode:screen}}:root[data-theme=dark] .w::before{filter:invert(1) hue-rotate(180deg);mix-blend-mode:screen}
+.ttl{border:0;background:none;display:flex;align-items:center;gap:2px;padding:0;min-height:44px;font-size:16px;white-space:nowrap}.ttl svg{width:18px;height:18px}.un .c{color:var(--acc)!important}.qs{opacity:.75;margin-top:-4px}.rng{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:14px;color:var(--ink2)}.rng select{flex:1;font:inherit;font-size:15px;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 10px}
+/* 문제 */
+.stem{font-size:20px;line-height:1.75;margin:14px 0 6px}.ox{display:grid;grid-template-columns:1fr 1fr;gap:12px}.ox button{height:84px;font-size:42px;font-weight:700;line-height:1;border:2px solid var(--line);background:var(--panel);border-radius:16px;transition:transform .08s}.ox button:first-child{color:var(--ok);background:var(--oks)}.ox button:last-child{color:var(--ng);background:var(--ngs)}
+.ans{margin-top:12px;padding:14px;border-radius:12px;background:var(--oks)}.ans.bad{background:var(--ngs)}.ans>b{font-size:18px;color:var(--ok)}.ans.bad>b{color:var(--ng)}.ans p{font-size:18px;margin:4px 0 0}.cb{font-weight:700;color:var(--acc);animation:pop .3s}@keyframes pop{0%{transform:scale(.5)}60%{transform:scale(1.25)}}.tag{border:1px solid currentColor;border-radius:5px;padding:0 7px;font-size:13px}
+.li{display:flex;gap:10px;align-items:center;border-bottom:1px solid var(--line);padding:8px 0}.li .g{flex:1}.li.cur{font-weight:700}
+.st{width:40px;height:40px;flex:none;border-radius:50%;border:2px dashed var(--line);display:grid;place-items:center;font-size:14px;color:var(--ink3);font-weight:700}.st.d{border:2px solid var(--ng);color:var(--ng);transform:rotate(-12deg)}.st.n{border:2px solid var(--acc);background:var(--acc);color:var(--on)}
+.seal{width:132px;height:132px;margin:14px auto;border-radius:50%;border:5px double var(--ng);color:var(--ng);display:grid;place-content:center;text-align:center;font-weight:700;font-size:26px;line-height:1.2;transform:rotate(-10deg);animation:seal .35s cubic-bezier(.2,1.6,.4,1)}@keyframes seal{from{transform:rotate(-10deg) scale(2.4);opacity:0}}.seal small{font-size:14px}
+.cf{position:fixed;top:-14px;width:9px;height:14px;z-index:30;pointer-events:none;animation:cf 1.8s ease-in forwards}@keyframes cf{to{transform:translate(var(--dx),105vh) rotate(720deg)}}
+/* 조문 */
+.lt{display:flex;gap:6px;overflow-x:auto;position:sticky;top:-14px;z-index:4;background:var(--paper);padding:10px 0;margin-top:-10px;scrollbar-width:none}.lt .chip{flex:none;font-weight:600}
+.lw p{font-size:18px;line-height:1.85;margin:12px 0 0;padding-left:1.2em;text-indent:-1.2em}.lw .i1{padding-left:2.4em;font-size:17px;margin-top:8px}.lw u{text-decoration:none;background:linear-gradient(transparent 62%,light-dark(#cfeebb,#355c2a) 62%);font-weight:600}.lw p.hl{background:var(--hl);border-radius:8px}.lw .bk{display:inline;background:var(--ok);line-height:1.6}.lw .bk.o{background:var(--oks)}.lw p.no{padding-left:0;text-indent:0}.lw .q{padding-left:1.2em;margin-top:4px}.vio{margin-top:14px;padding:12px 14px;border-radius:10px;background:var(--ngs);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.th{margin:14px 0 4px;border-left:4px solid #4fb06c;padding:8px 10px;font-weight:700;background:var(--well);border-radius:0 8px 8px 0}.lc{font-size:14px;font-weight:600;color:var(--ink2);margin:10px 0 0 4px}.g{flex:1}
+/* 오답 */
+.wq{border-left:4px solid var(--ng)}.wq.dn{border-color:var(--ok)}.wq .t{font-size:17px;line-height:1.65;border:0;background:none;text-align:left;padding:4px 0;width:100%}.dots{letter-spacing:3px;color:var(--ok)}textarea{width:100%;border:1px solid var(--line);background:var(--paper);border-radius:10px;padding:10px 12px;min-height:70px;resize:vertical;font-size:16px}
+/* 두문자 */
+.dmctl{display:grid;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--line)}.dmctl .r{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.dmctl .k{font-size:13px;color:var(--ink3);width:28px}.dmctl .seg{flex:1}.dmctl .seg button{padding:6px 4px;font-size:13px}
+.dmg1{display:flex;align-items:center;gap:8px;font-weight:700;margin:14px 0 4px;padding:9px;background:var(--well);border-radius:8px}.dmg1 .n{margin-left:auto;font-size:13px;font-weight:400;color:var(--ink3)}input[type=checkbox]{width:21px;height:21px;flex:none;accent-color:#0a74c8}.dmg3{font-size:14px;color:var(--ink2);margin:9px 0 1px 6px}
+.dmit{display:flex;gap:8px;align-items:center;width:100%;text-align:left;border:0;border-left:3px solid #38a8ff;margin:3px 0;padding:11px;border-radius:8px;background:var(--dms)}.dmit .lt2{flex:1;font-size:19px;font-weight:700;letter-spacing:2px;color:var(--dm)}.dmit.own{border-left-color:#a6dcfa}
+.dmx{margin:2px 0 8px;border:1px solid var(--line);border-radius:8px;padding:10px;display:grid;gap:8px}.dmr{display:grid;grid-template-columns:16px 50px minmax(0,1fr);gap:8px;align-items:center}.dmr .i{font-size:13px;color:var(--ink3)}.dml{border:1px solid #0a74c8;border-radius:10px;min-height:50px;font-size:25px;font-weight:700;display:grid;place-items:center;background:var(--panel);width:100%;padding:0;text-align:center}.hidebar{border:1px dashed var(--line);border-radius:10px;min-height:50px;background:var(--well);color:var(--ink3);font-size:14px;text-align:left;padding:6px 10px}
+.cue{font-size:20px;font-weight:600;margin:4px 0 12px}.qc .dmr{margin-top:8px}.jr{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.jr .o{border-color:var(--ok);color:var(--ok)}.jr .x{border-color:var(--ng);color:var(--ng)}
+#toast{position:fixed;left:50%;top:66px;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:10px 18px;border-radius:99px;z-index:20;font-size:15px;max-width:92vw;pointer-events:none;text-align:center}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+<div id="app"><div id="top"><button class="ttl" data-v2="home" aria-label="과목 바꾸기"><b id="ttl"></b><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button><div id="pg"></div><span class="s pc" id="sv" hidden></span><button class="tb pri pc" data-v2="step">학습</button><button class="tb pc" data-v2="w">오답노트</button><button class="tb pc" data-v2="l">조문</button><button class="chip" id="fz" aria-label="글씨 크기 바꾸기">가</button><button id="so" aria-label="소리"></button></div>
+<div id="body"><aside id="side"><div class="seg"><button data-t="toc">목차</button><button data-t="dm">두문자</button></div><div id="tree"></div></aside><div id="mid"><main id="m"></main><div id="rdbar" hidden></div><div id="dock" hidden></div></div><aside id="ref" hidden></aside></div>
+<nav id="nav" aria-label="메뉴"></nav></div><div id="veil"></div><div id="toast" hidden role="status"></div>
+<script src="js/jszip.min.js"></script><script src="js/core.js"></script>
+</body></html>

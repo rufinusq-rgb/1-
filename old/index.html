@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>공인노무사 1차 4과목 통합 학습 v2.2 (Drive API 전용)</title>
+  <link rel="stylesheet" href="styles.css?v=2.2.0" />
+  <!-- Google Identity Services (OAuth 2.0 Token Client) -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <!-- PDF.js (Active Subject Only) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- JSZip (Drive ZIP 내부 PDF 직접 추출용) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="brand">
+        <div class="brand-mark">노무</div>
+        <div class="brand-title">CPLA 1차 4과목 통합 학습 <span class="muted" style="font-size:11px;">v2.2</span></div>
+        <span class="brand-badge">Drive 전용 · 저장소 0</span>
+      </div>
+      <div class="header-actions">
+        <div id="syncStatusPill" class="sync-pill" title="Google Drive 동기화 상태">
+          <span class="dot"></span>
+          <span id="syncStatusText">연결 대기</span>
+        </div>
+        <button id="btnManualSave" class="btn btn-sm" disabled title="변경사항 즉시 Drive 저장">지금 저장</button>
+        <button id="btnDriveConnect" class="btn btn-primary btn-sm">Drive 연결</button>
+        <button id="btnOpenSettings" class="btn btn-sm hide-mobile">설정</button>
+        <button id="btnOpenGuide" class="btn btn-ghost btn-sm hide-mobile">연결 가이드</button>
+      </div>
+    </header>
+
+    <!-- Global Status / Anti-Wipe Error Banner -->
+    <div id="globalBanner" class="status-banner hidden">
+      <div id="globalBannerMsg"></div>
+      <div id="globalBannerActions" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+    </div>
+
+    <!-- Subject Tabs -->
+    <nav class="subject-bar" aria-label="과목 선택">
+      <div id="subjectTabs" class="subject-tabs"></div>
+      <div class="subject-bar-right">
+        <button id="btnToggleToc" class="btn btn-xs hide-mobile">목차 접기</button>
+        <button id="btnOpenImport" class="btn btn-xs">+ 문제 등록/가져오기</button>
+        <button id="btnExportJson" class="btn btn-xs hide-mobile">JSON 내보내기</button>
+        <button id="btnOpenSettingsMobile" class="btn btn-xs hide-desktop">설정</button>
+      </div>
+    </nav>
+
+    <!-- Main 3-Pane Responsive Workspace -->
+    <main id="workspace" class="workspace">
+      <!-- Left Pane: TOC Sidebar -->
+      <aside id="paneToc" class="pane pane-toc">
+        <div class="pane-head">
+          <span id="tocPaneTitle" class="pane-title">교재 목차</span>
+          <button id="btnAddTocUnit" class="btn btn-xs">+ 단원 추가</button>
+        </div>
+        <div id="tocContainer" class="pane-scroll"></div>
+      </aside>
+
+      <!-- Center Pane: Quiz / Wrong Notes / Dashboard / Drive Converter -->
+      <section id="paneStudy" class="pane pane-study mobile-active">
+        <div class="pane-head">
+          <div class="mode-tabs" id="modeTabs">
+            <button class="mode-tab active" data-mode="daily">오늘의 20문제</button>
+            <button class="mode-tab" data-mode="rapid">O/X 빠른 회전</button>
+            <button class="mode-tab" data-mode="wrong">자주 틀린 문제</button>
+            <button class="mode-tab" data-mode="dashboard">정답률 대시보드</button>
+            <button class="mode-tab" data-mode="converter">드라이브 변환기</button>
+          </div>
+          <span id="hydrationBadge" class="chip">대기</span>
+        </div>
+        <div id="studyContainer" class="pane-scroll"></div>
+      </section>
+
+      <!-- Right Pane: Active Subject PDF Viewer -->
+      <section id="panePdf" class="pane pane-pdf">
+        <div class="pdf-toolbar">
+          <span id="pdfFileLabel" class="pane-title" style="max-width:130px;">PDF 미연결</span>
+          <button id="btnPdfPrev" class="btn btn-xs" disabled>◀</button>
+          <span class="muted" style="font-size:12px;">PDF</span>
+          <input id="pdfPageInput" class="pdf-input-sm" type="number" min="1" value="1" disabled />
+          <span id="pdfTotalPages" class="muted" style="font-size:12px;">/ -</span>
+          <button id="btnPdfNext" class="btn btn-xs" disabled>▶</button>
+          <span class="muted" style="font-size:12px;margin-left:4px;">오프셋</span>
+          <input id="pdfOffsetInput" class="pdf-input-sm" type="number" value="0" title="PDF 페이지 = 인쇄 쪽수 + 오프셋" />
+          <button id="btnPdfZoomOut" class="btn btn-xs" disabled>-</button>
+          <span id="pdfZoomLabel" class="muted" style="font-size:12px;">100%</span>
+          <button id="btnPdfZoomIn" class="btn btn-xs" disabled>+</button>
+          <button id="btnPdfBrowseDrive" class="btn btn-xs btn-primary" style="margin-left:auto;">드라이브에서 PDF 선택</button>
+          <button id="btnPdfUploadDrive" class="btn btn-xs" disabled title="현재 메모리의 PDF를 Google Drive 앱 폴더에 저장">앱 폴더 연결</button>
+          <label class="btn btn-xs" style="cursor:pointer;" title="선택 사항: PC/기기 파일 직접 열기">
+            기기 파일
+            <input id="pdfLocalFileInput" type="file" accept="application/pdf" class="hidden" />
+          </label>
+        </div>
+        <div class="pdf-search-bar">
+          <input id="pdfSearchInput" type="text" placeholder="현재 PDF 텍스트 검색 (키워드 입력 후 Enter)" />
+          <button id="btnPdfSearch" class="btn btn-sm" disabled>검색</button>
+        </div>
+        <div id="pdfSearchResults" class="pdf-results hidden"></div>
+        <div id="pdfViewport" class="pdf-viewport">
+          <div class="pdf-empty">
+            <h3>현재 과목 PDF가 연결되지 않았습니다</h3>
+            <p>PC 다운로드 없이 Google Drive의 기존 <strong>.pdf</strong> 또는 <strong>.zip(Flexcil 백업 등)</strong> 내부 PDF를 바로 연결할 수 있습니다.</p>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+              <button id="btnPdfBrowseDriveEmpty" class="btn btn-primary btn-sm">드라이브에서 PDF 선택</button>
+              <label class="btn btn-sm" style="cursor:pointer;">
+                기기 파일 열기
+                <input id="pdfLocalFileInputEmpty" type="file" accept="application/pdf" class="hidden" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Mobile Bottom Navigation (<900px) -->
+    <nav class="mobile-nav" aria-label="모바일 화면 전환">
+      <button class="mobile-nav-btn active" data-mobile-pane="paneStudy">
+        <span class="ico">✓</span><span>퀴즈·변환기</span>
+      </button>
+      <button class="mobile-nav-btn" data-mobile-pane="panePdf">
+        <span class="ico">📄</span><span>교재 PDF</span>
+      </button>
+      <button class="mobile-nav-btn" data-mobile-pane="paneToc">
+        <span class="ico">☰</span><span>목차·대시보드</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Drive File Browser Modal (.pdf / .zip in memory) -->
+  <div id="modalDriveBrowser" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:680px;">
+      <div class="modal-head">
+        <h2 id="driveBrowserTitle">Google Drive 파일 선택 (.pdf / .zip)</h2>
+        <button class="btn btn-ghost btn-sm" data-close="modalDriveBrowser">닫기</button>
+      </div>
+      <div class="modal-body">
+        <div id="driveBrowserTargetNote" class="status-banner info" style="border-radius:10px;margin-bottom:10px;padding:8px 10px;font-size:12.5px;"></div>
+        <div class="converter-row" style="margin-bottom:10px;">
+          <input id="driveSearchInput" type="text" placeholder="파일명 검색 (예: Flexcil, 이름없는 노트, 법필문)" style="flex:1;min-width:180px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:9px;" />
+          <button id="btnRefreshDriveFiles" class="btn btn-sm">목록 새로고침</button>
+        </div>
+        <div id="driveBrowserStatus" class="muted" style="font-size:12px;margin-bottom:6px;"></div>
+        <div id="driveDownloadPanel" class="hidden" style="margin-bottom:10px;padding:10px 12px;background:var(--surface-alt);border:1px solid var(--border-strong);border-radius:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+            <span id="driveDownloadLabel" style="font-size:12.5px;font-weight:600;">다운로드 준비 중...</span>
+            <button id="btnCancelDriveDownload" class="btn btn-xs btn-danger">다운로드 취소</button>
+          </div>
+          <div class="progress-track"><div id="driveDownloadBar" class="progress-fill" style="width:0%"></div></div>
+        </div>
+        <div id="driveBrowserError" class="status-banner error hidden" style="border-radius:10px;margin-bottom:10px;padding:9px 11px;font-size:12.5px;"></div>
+        <div id="driveBrowserList" style="border:1px solid var(--border);border-radius:12px;overflow:hidden;max-height:320px;overflow-y:auto;"></div>
+        <div id="zipEntryPanel" class="hidden" style="margin-top:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong id="zipEntryTitle" style="font-size:13px;">ZIP 내부 PDF 목록</strong>
+            <button id="btnCloseZipPanel" class="btn btn-xs">목록 닫기</button>
+          </div>
+          <div id="zipEntryWarn" class="warn-pill hidden"></div>
+          <div id="zipEntryList" style="border:1px solid var(--border);border-radius:12px;overflow:hidden;max-height:240px;overflow-y:auto;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalDriveBrowser">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="modalSettings" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>초기 설정 & Google Drive 연동 (v2)</h2>
+        <button class="btn btn-ghost btn-sm" data-close="modalSettings">닫기</button>
+      </div>
+      <div class="modal-body">
+        <div class="status-banner info" style="border-radius:10px;margin-bottom:12px;">
+          <div><strong>ZERO 브라우저 저장소 정책:</strong> 모든 학습 기록·문제·설정은 Google Drive <code>CPLA_1차_학습앱/</code> 폴더에만 저장됩니다.</div>
+        </div>
+        <div class="field">
+          <label for="inputClientId">Google OAuth 2.0 Client ID (config.js 기본 내장됨)</label>
+          <input id="inputClientId" type="text" placeholder="224428141720-xxxx.apps.googleusercontent.com" />
+        </div>
+        <div class="field">
+          <label for="inputDailyTarget">과목별 일일 목표 문제 수</label>
+          <input id="inputDailyTarget" type="number" min="5" max="100" value="20" />
+        </div>
+        <div class="field">
+          <label>현재 과목 Drive PDF 연결 정보</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="inputSubjectPdfId" type="text" placeholder="Drive PDF fileId (예: 1AbC...)" style="flex:1;min-width:180px;" />
+            <input id="inputSubjectPdfName" type="text" placeholder="표시 파일명" style="width:160px;" />
+          </div>
+          <div class="field-hint"><code>드라이브에서 PDF 선택</code> 버튼으로 연결하면 자동으로 <code>fileId</code>가 저장됩니다.</div>
+        </div>
+        <div class="field">
+          <label for="inputScopeSelect">OAuth 권한 범위</label>
+          <select id="inputScopeSelect">
+            <option value="https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly">drive.file + drive.readonly (기본 v2 · 기존 Drive PDF/ZIP 직접 읽기)</option>
+            <option value="https://www.googleapis.com/auth/drive.file">drive.file (최소 권한 · 앱 생성 파일만 접근)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>백업 복구 (backups/ 폴더)</label>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button id="btnListBackups" class="btn btn-sm">백업 목록 불러오기</button>
+            <span id="backupStatusText" class="muted" style="font-size:12px;">Drive 연결 후 확인 가능</span>
+          </div>
+          <div id="backupListBox" style="margin-top:8px;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalSettings">취소</button>
+        <button id="btnSaveSettingsModal" class="btn btn-primary">설정 적용 & Drive 연결</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import / OCR Paste Modal -->
+  <div id="modalImport" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>문제 일괄 등록 (OCR 붙여넣기 / JSON / CSV)</h2>
+        <button class="btn btn-ghost btn-sm" data-close="modalImport">닫기</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="importThemeSelect">기본 단원 (Theme)</label>
+          <select id="importThemeSelect"></select>
+        </div>
+        <div class="field">
+          <label for="importDefaultPage">기본 인쇄 쪽수</label>
+          <input id="importDefaultPage" type="number" min="1" value="88" />
+        </div>
+        <div class="field">
+          <label for="importRawText">텍스트 붙여넣기</label>
+          <textarea id="importRawText" placeholder="한 줄에 한 문제씩 입력하세요. 예:
+근로기준법은 상시 5인 이상 사업장에 원칙적으로 적용된다. [O] | 제11조 기본 원칙
+해고의 서면통지는 훈시규정에 불과하다. [X] | 제27조 효력요건"></textarea>
+          <div class="field-hint">지원 형식: <code>문장 [O] | 해설</code>, <code>문장 (X)</code>, 탭/CSV, JSON 배열.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label class="btn btn-sm" style="cursor:pointer;">
+            파일 불러오기 (.json/.csv/.txt)
+            <input id="importFileInput" type="file" accept=".json,.csv,.txt" class="hidden" />
+          </label>
+          <button id="btnExportCsv" class="btn btn-sm">현재 과목 CSV 내보내기</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalImport">닫기</button>
+        <button id="btnParseAndImport" class="btn btn-primary">현재 과목에 추가</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add TOC Unit Modal -->
+  <div id="modalAddToc" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:440px;">
+      <div class="modal-head">
+        <h2>단원 추가</h2>
+        <button class="btn btn-ghost btn-sm" data-close="modalAddToc">닫기</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="tocAddChapterSelect">챕터 선택</label>
+          <select id="tocAddChapterSelect"></select>
+        </div>
+        <div class="field">
+          <label for="tocAddCode">코드 (예: Theme 6)</label>
+          <input id="tocAddCode" type="text" placeholder="Theme 6" />
+        </div>
+        <div class="field">
+          <label for="tocAddTitle">단원명</label>
+          <input id="tocAddTitle" type="text" placeholder="예: 근로시간 및 휴게" />
+        </div>
+        <div class="field">
+          <label for="tocAddPage">인쇄 쪽수</label>
+          <input id="tocAddPage" type="number" min="1" value="1" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalAddToc">취소</button>
+        <button id="btnConfirmAddToc" class="btn btn-primary">추가</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Conflict Resolution Modal (Anti-Wipe) -->
+  <div id="modalConflict" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:480px;">
+      <div class="modal-head">
+        <h2>⚠️ 원격 저장 충돌 감지 (데이터 보호)</h2>
+      </div>
+      <div class="modal-body">
+        <p id="conflictMessage" style="margin-top:0;"></p>
+        <div id="conflictDetail" class="code-box"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnConflictPullRemote" class="btn btn-primary">드라이브 최신 기록 불러오기</button>
+        <button id="btnConflictOverwrite" class="btn btn-danger">현재 내용으로 덮어쓰기(백업 후)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Setup Guide Modal -->
+  <div id="modalGuide" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>Google Drive v2 연결 및 GitHub 업데이트 가이드</h2>
+        <button class="btn btn-ghost btn-sm" data-close="modalGuide">닫기</button>
+      </div>
+      <div class="modal-body">
+        <h3 style="margin:0 0 6px;font-size:14px;">1) v2 핵심 변경사항 (PC 다운로드 0)</h3>
+        <ul style="margin:0 0 10px;padding-left:20px;">
+          <li><code>config.js</code>에 OAuth 클라이언트 ID와 <code>drive.readonly</code> 권한이 기본 내장되어 있습니다.</li>
+          <li><strong>드라이브 변환기</strong> 탭에서 Google Drive의 <code>.pdf</code> 및 <code>.zip</code>(Flexcil 백업 등)을 메모리로 직접 열어 OCR 텍스트 추출 + 노란 형광펜(강사풀이) 감지를 수행합니다.</li>
+          <li>추출 결과는 기존 <code>questions_labor1.json</code>과 자동 병합되어(수동 수정·정답·진도 보존) Drive에 바로 저장됩니다.</li>
+        </ul>
+        <h3 style="margin:0 0 6px;font-size:14px;">2) GitHub Pages 업데이트 (<code>rufinusq-rgb/1-</code>)</h3>
+        <p style="margin:0 0 10px;"><code>cpla-drive-study-app-v2.zip</code> 압축 해제 파일들을 저장소 <code>rufinusq-rgb/1-</code>에 덮어쓰기 업로드하면 1~2분 뒤 v2로 반영됩니다.</p>
+        <h3 style="margin:0 0 6px;font-size:14px;">3) 대용량 ZIP 주의</h3>
+        <p style="margin:0 0 10px;">300MB가 넘는 ZIP 파일은 모바일보다 PC 브라우저 탭에서 더 안정적으로 해제됩니다.</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" data-close="modalGuide">확인</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="config.js?v=2.2.0"></script>
+  <script src="data/toc-labor1.js?v=2.2.0"></script>
+  <script src="app.js?v=2.2.0"></script>
+</body>
+</html>

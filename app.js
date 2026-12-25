@@ -1,2269 +1,315 @@
-/*
- * 공인노무사 1차 4과목 통합 학습 웹 앱 v2 (Option B: Google Drive API 전용)
- * 핵심 원칙:
- *   1. 브라우저 영구 저장소 미사용 — 순수 메모리 + Google Drive 동기화
- *   2. Anti-Wipe 로드 우선 가드(hydrationState === 'hydrated' 이전 저장 절대 차단)
- *   3. 저장 직전 원격 modifiedTime 충돌 검사 및 일일 자동 백업(backups/)
- *   4. 과목 전환 시 이전 PDF 인스턴스 destroy()로 모바일/태블릿 메모리 보호
- *   5. v2: Google Drive .pdf/.zip(JSZip) 직접 브라우저 + 법필문 I OCR 변환기(노란 형광펜 듀얼 감지)
- */
-(function () {
-  "use strict";
-
-  const CFG = window.APP_CONFIG || {
-    GOOGLE_CLIENT_ID: "",
-    DRIVE_FOLDER_NAME: "CPLA_1차_학습앱",
-    DRIVE_BACKUP_FOLDER_NAME: "backups",
-    DRIVE_SCOPES: "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly",
-    AUTO_SAVE_DEBOUNCE_MS: 1800,
-    DEFAULT_DAILY_TARGET: 20
-  };
-
-  const SUBJECT_IDS = ["labor1", "civil", "social", "mgmt"];
-  const SUBJECT_LABELS = {
-    labor1: "노동법 I (법필문)",
-    civil: "민법",
-    social: "사회보험법",
-    mgmt: "경영학개론"
-  };
-
-  if (window.pdfjsLib && window.pdfjsLib.GlobalWorkerOptions) {
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-  }
-
-  // --- 전역 인메모리 상태 ---
-  const state = {
-    activeSubject: "labor1",
-    activeMode: "daily", // daily | rapid | wrong | dashboard | converter
-    wrongFilter: "wrong1",
-    selectedThemeFilter: null,
-    tocCollapsed: false,
-    mobilePane: "paneStudy",
-
-    // OAuth & Drive
-    clientId: CFG.GOOGLE_CLIENT_ID || "",
-    scopes: CFG.DRIVE_SCOPES || "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly",
-    accessToken: null,
-    tokenExpiresAt: 0,
-    tokenClient: null,
-    driveFolderId: null,
-    backupFolderId: null,
-    hydrationState: "idle", // idle | loading | hydrated | error
-    lastSyncTime: null,
-    dirtyFiles: new Set(),
-    isSaving: false,
-    autoSaveTimer: null,
-    pendingConflict: null,
-
-    fileMeta: {
-      settings: null,
-      questions: { labor1: null, civil: null, social: null, mgmt: null },
-      progress: { labor1: null, civil: null, social: null, mgmt: null }
-    },
-
-    settings: {
-      dailyTarget: CFG.DEFAULT_DAILY_TARGET || 20,
-      lastActiveSubject: "labor1",
-      pdfs: {
-        labor1: { fileId: "", fileName: "", offset: 0 },
-        civil: { fileId: "", fileName: "", offset: 0 },
-        social: { fileId: "", fileName: "", offset: 0 },
-        mgmt: { fileId: "", fileName: "", offset: 0 }
-      },
-      customTocAdditions: {
-        labor1: [],
-        civil: [],
-        social: [],
-        mgmt: []
-      }
-    },
-
-    questions: {
-      labor1: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.labor1) || []),
-      civil: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.civil) || []),
-      social: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.social) || []),
-      mgmt: cloneDeep((window.SEED_QUESTIONS && window.SEED_QUESTIONS.mgmt) || [])
-    },
-
-    progress: {
-      labor1: { attempts: {}, dailyHistory: {}, lastBackupDate: "" },
-      civil: { attempts: {}, dailyHistory: {}, lastBackupDate: "" },
-      social: { attempts: {}, dailyHistory: {}, lastBackupDate: "" },
-      mgmt: { attempts: {}, dailyHistory: {}, lastBackupDate: "" }
-    },
-
-    quizQueue: [],
-    quizIndex: 0,
-    quizAnswered: false,
-    quizChosen: null,
-
-    pdf: {
-      subjectId: null,
-      doc: null,
-      rawBytes: null,
-      fileName: "",
-      page: 1,
-      numPages: 0,
-      scale: 1.0,
-      rendering: false,
-      searchHits: []
-    },
-
-    // v2: Drive 파일 브라우저 & JSZip 상태
-    driveBrowser: {
-      purpose: "viewer", // viewer | converter
-      files: [],
-      loading: false,
-      downloading: false,
-      abortController: null,
-      search: "",
-      activeZipInstance: null,
-      activeZipName: "",
-      activeZipSize: 0
-    },
-
-    // v2: 법필문 I OCR 변환기 상태
-    converter: {
-      sourceName: "",
-      sourceFileId: "",
-      doc: null,
-      numPages: 0,
-      startPage: 10,
-      endPage: 30,
-      offset: 0,
-      useAnnotCheck: true,
-      usePixelCheck: true,
-      yellowThreshold: 35,
-      running: false,
-      paused: false,
-      cancelled: false,
-      currentPage: 0,
-      statusText: "드라이브에서 PDF 또는 ZIP을 선택하세요.",
-      onlyInstructor: false,
-      extracted: []
-    },
-
-    collapsedChapters: {}
-  };
-
-  // --- 유틸리티 ---
-  function cloneDeep(obj) {
-    return JSON.parse(JSON.stringify(obj));
-  }
-
-  function todayStr() {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  }
-
-  function timeHHMM(dateObj) {
-    const d = dateObj || new Date();
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  }
-
-  function formatBytes(bytes) {
-    const n = Number(bytes) || 0;
-    if (n <= 0) return "-";
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function escHtml(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function hashSeed(str) {
-    let h = 2166136261 >>> 0;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return h >>> 0;
-  }
-
-  function shortHash(str) {
-    return hashSeed(str).toString(36).slice(0, 6);
-  }
-
-  function mulberry32(seed) {
-    let a = seed >>> 0;
-    return function () {
-      a |= 0;
-      a = (a + 0x6d2b79f5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  function showToast(msg, duration = 2600) {
-    const el = document.getElementById("toast");
-    if (!el) return;
-    el.textContent = msg;
-    el.classList.add("show");
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove("show"), duration);
-  }
-
-  function getTotalAnsweredCount(prog) {
-    if (!prog || !prog.attempts) return 0;
-    return Object.values(prog.attempts).reduce((sum, rec) => sum + (rec.total || 0), 0);
-  }
-
-  function getSubjectToc(subjectId) {
-    const tocSource = (window.TOC_DATA && window.TOC_DATA[subjectId]) || { chapters: [] };
-    const base = cloneDeep(tocSource);
-    if (!Array.isArray(base.chapters)) base.chapters = [];
-    const extras = (state.settings.customTocAdditions && state.settings.customTocAdditions[subjectId]) || [];
-    extras.forEach((item) => {
-      const ch = base.chapters.find((c) => c.id === item.chapterId);
-      if (ch && Array.isArray(ch.themes)) ch.themes.push({ id: item.id, code: item.code, title: item.title, page: item.page });
-    });
-    return base;
-  }
-
-  function flattenThemes(toc) {
-    const out = [];
-    toc.chapters.forEach((ch) => {
-      ch.themes.forEach((th) => {
-        out.push({ chapterId: ch.id, chapterTitle: ch.title, id: th.id, code: th.code, title: th.title, page: th.page, isChild: false });
-        if (Array.isArray(th.children)) {
-          th.children.forEach((c) => {
-            out.push({ chapterId: ch.id, chapterTitle: ch.title, id: c.id, code: c.code, title: c.title, page: c.page, isChild: true });
-          });
-        }
-      });
-    });
-    return out;
-  }
-
-  function getThemeLabel(subjectId, themeId) {
-    const list = flattenThemes(getSubjectToc(subjectId));
-    const found = list.find((t) => t.id === themeId);
-    return found ? `${found.code} ${found.title}` : "기타 단원";
-  }
-
-  // 인쇄 쪽수를 기준으로 법필문 I(또는 활성 과목) 가장 가까운 이전 단원 자동 매핑
-  function mapPrintedPageToToc(subjectId, printedPage) {
-    const list = flattenThemes(getSubjectToc(subjectId)).sort((a, b) => a.page - b.page);
-    if (list.length === 0) return { chapterId: "", themeId: "" };
-    let chosen = list[0];
-    for (const item of list) {
-      if (item.page <= printedPage) chosen = item;
-      else break;
-    }
-    return { chapterId: chosen.chapterId, themeId: chosen.id };
-  }
-
-  // --- 배너 및 동기화 UI ---
-  function setBanner(type, message, actions = []) {
-    const bar = document.getElementById("globalBanner");
-    const msgEl = document.getElementById("globalBannerMsg");
-    const actEl = document.getElementById("globalBannerActions");
-    if (!bar || !msgEl || !actEl) return;
-    if (!type || !message) {
-      bar.className = "status-banner hidden";
-      msgEl.innerHTML = "";
-      actEl.innerHTML = "";
-      return;
-    }
-    bar.className = `status-banner ${type}`;
-    msgEl.innerHTML = message;
-    actEl.innerHTML = "";
-    actions.forEach((a) => {
-      const btn = document.createElement("button");
-      btn.className = `btn btn-xs ${a.primary ? "btn-primary" : ""}`;
-      btn.textContent = a.label;
-      btn.addEventListener("click", a.onClick);
-      actEl.appendChild(btn);
-    });
-  }
-
-  function updateSyncUI() {
-    const pill = document.getElementById("syncStatusPill");
-    const txt = document.getElementById("syncStatusText");
-    const saveBtn = document.getElementById("btnManualSave");
-    const badge = document.getElementById("hydrationBadge");
-    const connectBtn = document.getElementById("btnDriveConnect");
-
-    if (connectBtn) connectBtn.textContent = state.accessToken ? "Drive 재연결" : "Drive 연결";
-
-    let pillCls = "sync-pill";
-    let statusStr = "연결 대기 (미리보기)";
-    let badgeText = "미리보기";
-    let badgeCls = "chip";
-
-    if (state.hydrationState === "loading") {
-      pillCls += " saving"; statusStr = "불러오는 중..."; badgeText = "로딩 중"; badgeCls = "chip primary";
-    } else if (state.hydrationState === "error") {
-      pillCls += " error"; statusStr = "동기화 오류 · 보호됨"; badgeText = "저장 차단됨"; badgeCls = "chip bad";
-    } else if (state.isSaving) {
-      pillCls += " saving"; statusStr = "저장 중..."; badgeText = "동기화 중"; badgeCls = "chip primary";
-    } else if (state.hydrationState === "hydrated") {
-      if (state.dirtyFiles.size > 0) {
-        pillCls += " dirty"; statusStr = "미저장 변경 있음"; badgeText = "미저장"; badgeCls = "chip warn";
-      } else {
-        pillCls += " saved";
-        statusStr = state.lastSyncTime ? `저장됨 · ${timeHHMM(state.lastSyncTime)}` : "동기화됨";
-        badgeText = "안전 연결됨";
-        badgeCls = "chip ok";
-      }
-    }
-
-    if (pill) pill.className = pillCls;
-    if (txt) txt.textContent = statusStr;
-    if (badge) { badge.textContent = badgeText; badge.className = badgeCls; }
-    if (saveBtn) saveBtn.disabled = !(state.hydrationState === "hydrated" && state.accessToken && !state.isSaving);
-  }
-
-  window.addEventListener("beforeunload", (e) => {
-    if (state.hydrationState === "hydrated" && state.dirtyFiles.size > 0) {
-      e.preventDefault();
-      e.returnValue = "저장되지 않은 학습 기록이 있습니다. 페이지를 떠나시겠습니까?";
-    }
-  });
-
-  // --- Google Drive API 래퍼 ---
-  async function driveFetch(url, options = {}) {
-    if (!state.accessToken) throw new Error("AUTH_REQUIRED");
-    const headers = Object.assign({ Authorization: `Bearer ${state.accessToken}` }, options.headers || {});
-    const res = await fetch(url, Object.assign({}, options, { headers }));
-    if (res.status === 401) {
-      state.accessToken = null;
-      throw new Error("AUTH_EXPIRED");
-    }
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      const err = new Error(`DRIVE_HTTP_${res.status}: ${body.slice(0, 180)}`);
-      err.status = res.status;
-      throw err;
-    }
-    return res;
-  }
-
-  async function findOrCreateFolder(name, parentId = null) {
-    let q = `name = '${name.replace(/'/g, "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-    if (parentId) q += ` and '${parentId}' in parents`;
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime%20asc&fields=files(id,name,createdTime)&pageSize=20`;
-    const res = await driveFetch(url);
-    const data = await res.json();
-    if (Array.isArray(data.files) && data.files.length > 0) return data.files[0].id;
-    const meta = { name, mimeType: "application/vnd.google-apps.folder" };
-    if (parentId) meta.parents = [parentId];
-    const createRes = await driveFetch("https://www.googleapis.com/drive/v3/files?fields=id,name", {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=UTF-8" },
-      body: JSON.stringify(meta)
-    });
-    return (await createRes.json()).id;
-  }
-
-  async function findExactFile(folderId, fileName) {
-    const q = `name = '${fileName.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed = false`;
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime,size)&pageSize=10`;
-    const res = await driveFetch(url);
-    const data = await res.json();
-    if (!Array.isArray(data.files)) throw new Error("INVALID_FILE_LIST_RESPONSE");
-    return data.files.length > 0 ? data.files[0] : null;
-  }
-
-  async function downloadJsonFile(fileId) {
-    const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-    const text = await res.text();
-    try { return JSON.parse(text); } catch (e) { throw new Error(`JSON_PARSE_ERROR:${fileId}`); }
-  }
-
-  async function getFileModifiedTime(fileId) {
-    const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,modifiedTime,name`);
-    return await res.json();
-  }
-
-  function buildMultipartBody(metadata, contentText, mimeType = "application/json") {
-    const boundary = "-------cplaDriveBoundary" + Date.now();
-    const body =
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
-      `--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contentText}\r\n--${boundary}--`;
-    return { contentType: `multipart/related; boundary="${boundary}"`, body };
-  }
-
-  async function createJsonFile(folderId, fileName, dataObj) {
-    const mp = buildMultipartBody(
-      { name: fileName, parents: [folderId], mimeType: "application/json" },
-      JSON.stringify(dataObj, null, 2)
-    );
-    const res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime", {
-      method: "POST",
-      headers: { "Content-Type": mp.contentType },
-      body: mp.body
-    });
-    return await res.json();
-  }
-
-  async function patchJsonFile(fileId, fileName, dataObj) {
-    const mp = buildMultipartBody({ name: fileName, mimeType: "application/json" }, JSON.stringify(dataObj, null, 2));
-    const res = await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,modifiedTime`, {
-      method: "PATCH",
-      headers: { "Content-Type": mp.contentType },
-      body: mp.body
-    });
-    return await res.json();
-  }
-
-  // --- Anti-Wipe Hydration ---
-  async function hydrateFromDrive() {
-    if (!state.accessToken) return;
-    state.hydrationState = "loading";
-    setBanner("info", "Google Drive <code>CPLA_1차_학습앱/</code> 폴더에서 기존 기록을 안전하게 불러오는 중입니다...");
-    updateSyncUI();
-
-    try {
-      state.driveFolderId = await findOrCreateFolder(CFG.DRIVE_FOLDER_NAME);
-      state.backupFolderId = await findOrCreateFolder(CFG.DRIVE_BACKUP_FOLDER_NAME, state.driveFolderId);
-
-      const settingsMeta = await findExactFile(state.driveFolderId, "settings.json");
-      if (settingsMeta) {
-        const remoteSettings = await downloadJsonFile(settingsMeta.id);
-        state.settings = Object.assign({}, state.settings, remoteSettings);
-        state.settings.pdfs = Object.assign(
-          { labor1: { fileId: "", fileName: "", offset: 0 }, civil: { fileId: "", fileName: "", offset: 0 }, social: { fileId: "", fileName: "", offset: 0 }, mgmt: { fileId: "", fileName: "", offset: 0 } },
-          remoteSettings.pdfs || {}
-        );
-        state.settings.customTocAdditions = Object.assign(
-          { labor1: [], civil: [], social: [], mgmt: [] },
-          remoteSettings.customTocAdditions || {}
-        );
-        state.fileMeta.settings = { id: settingsMeta.id, modifiedTime: settingsMeta.modifiedTime };
-      } else {
-        const created = await createJsonFile(state.driveFolderId, "settings.json", state.settings);
-        state.fileMeta.settings = { id: created.id, modifiedTime: created.modifiedTime };
-      }
-
-      for (const sid of SUBJECT_IDS) {
-        const qName = `questions_${sid}.json`;
-        const qMeta = await findExactFile(state.driveFolderId, qName);
-        if (qMeta) {
-          const remoteQ = await downloadJsonFile(qMeta.id);
-          if (!Array.isArray(remoteQ)) throw new Error(`INVALID_QUESTIONS_FORMAT:${qName}`);
-          state.questions[sid] = remoteQ;
-          state.fileMeta.questions[sid] = { id: qMeta.id, modifiedTime: qMeta.modifiedTime, count: remoteQ.length };
-        } else {
-          const created = await createJsonFile(state.driveFolderId, qName, state.questions[sid]);
-          state.fileMeta.questions[sid] = { id: created.id, modifiedTime: created.modifiedTime, count: state.questions[sid].length };
-        }
-
-        const pName = `progress_${sid}.json`;
-        const pMeta = await findExactFile(state.driveFolderId, pName);
-        if (pMeta) {
-          const remoteP = await downloadJsonFile(pMeta.id);
-          if (!remoteP || typeof remoteP !== "object") throw new Error(`INVALID_PROGRESS_FORMAT:${pName}`);
-          state.progress[sid] = {
-            attempts: remoteP.attempts || {},
-            dailyHistory: remoteP.dailyHistory || {},
-            lastBackupDate: remoteP.lastBackupDate || ""
-          };
-          state.fileMeta.progress[sid] = { id: pMeta.id, modifiedTime: pMeta.modifiedTime, count: getTotalAnsweredCount(state.progress[sid]) };
-        } else {
-          const created = await createJsonFile(state.driveFolderId, pName, state.progress[sid]);
-          state.fileMeta.progress[sid] = { id: created.id, modifiedTime: created.modifiedTime, count: getTotalAnsweredCount(state.progress[sid]) };
-        }
-      }
-
-      if (state.settings.lastActiveSubject && SUBJECT_IDS.includes(state.settings.lastActiveSubject)) {
-        state.activeSubject = state.settings.lastActiveSubject;
-      }
-
-      state.hydrationState = "hydrated";
-      state.dirtyFiles.clear();
-      state.lastSyncTime = new Date();
-      setBanner(null, "");
-      updateSyncUI();
-      showToast("Google Drive 기록 불러오기 완료");
-      rebuildQuizQueue(true);
-      renderAll();
-
-      const activePdfMeta = state.settings.pdfs[state.activeSubject];
-      if (activePdfMeta && activePdfMeta.fileId) {
-        loadPdfFromDrive(activePdfMeta.fileId, activePdfMeta.fileName);
-      }
-    } catch (err) {
-      console.error("Hydration failed:", err);
-      state.hydrationState = "error";
-      updateSyncUI();
-      const reason =
-        err.message === "AUTH_EXPIRED"
-          ? "로그인 토큰이 만료되었습니다."
-          : err.message.startsWith("JSON_PARSE_ERROR")
-            ? "드라이브 파일 JSON 파싱 오류입니다. 원본 보호를 위해 덮어쓰기를 차단했습니다."
-            : `오류 상세: ${err.message}`;
-      setBanner(
-        "error",
-        `<strong>[데이터 보호 중단]</strong> Google Drive에서 기록을 불러오지 못해 자동 저장이 차단되었습니다. (${escHtml(reason)})`,
-        [
-          { label: "다시 불러오기", primary: true, onClick: () => hydrateFromDrive() },
-          { label: "재로그인", onClick: () => requestDriveAuth(true) }
-        ]
-      );
-    }
-  }
-
-  function markDirty(key) {
-    state.dirtyFiles.add(key);
-    updateSyncUI();
-    if (state.hydrationState !== "hydrated" || !state.accessToken) return;
-    clearTimeout(state.autoSaveTimer);
-    state.autoSaveTimer = setTimeout(() => flushDirtyFiles(), CFG.AUTO_SAVE_DEBOUNCE_MS || 1800);
-  }
-
-  async function saveSingleFileWithConflictCheck(key, fileName, payload, metaObj, isProgress, sid, skipConflictCheck = false) {
-    if (!metaObj || !metaObj.id) {
-      const created = await createJsonFile(state.driveFolderId, fileName, payload);
-      return { id: created.id, modifiedTime: created.modifiedTime, count: isProgress ? getTotalAnsweredCount(payload) : undefined };
-    }
-    if (!skipConflictCheck) {
-      const remoteInfo = await getFileModifiedTime(metaObj.id);
-      if (remoteInfo.modifiedTime && metaObj.modifiedTime && remoteInfo.modifiedTime !== metaObj.modifiedTime) {
-        const remoteJson = await downloadJsonFile(metaObj.id);
-        const remoteCount = isProgress ? getTotalAnsweredCount(remoteJson) : Array.isArray(remoteJson) ? remoteJson.length : 0;
-        const localCount = isProgress ? getTotalAnsweredCount(payload) : Array.isArray(payload) ? payload.length : 0;
-        openConflictModal({
-          key, fileName, sid, isProgress,
-          remoteTime: remoteInfo.modifiedTime,
-          localTime: metaObj.modifiedTime,
-          remoteCount, localCount, remoteJson, localJson: payload, metaObj
-        });
-        return null;
-      }
-    }
-    const updated = await patchJsonFile(metaObj.id, fileName, payload);
-    const newCount = isProgress ? getTotalAnsweredCount(payload) : Array.isArray(payload) ? payload.length : undefined;
-
-    if (isProgress && sid && state.backupFolderId) {
-      const today = todayStr();
-      const prevCount = metaObj.count || 0;
-      if (state.progress[sid].lastBackupDate !== today && newCount >= prevCount && newCount > 0) {
-        try {
-          const bkName = `progress_${sid}_${today}.json`;
-          const existingBk = await findExactFile(state.backupFolderId, bkName);
-          if (existingBk) await patchJsonFile(existingBk.id, bkName, payload);
-          else await createJsonFile(state.backupFolderId, bkName, payload);
-          state.progress[sid].lastBackupDate = today;
-        } catch (bkErr) {
-          console.warn("Daily backup warning:", bkErr);
-        }
-      }
-    }
-    return { id: updated.id, modifiedTime: updated.modifiedTime, count: newCount };
-  }
-
-  async function flushDirtyFiles(skipConflictCheck = false) {
-    if (state.hydrationState !== "hydrated") {
-      showToast("드라이브 로드 완료 전에는 저장할 수 없습니다.");
-      return;
-    }
-    if (!state.accessToken || state.isSaving || state.dirtyFiles.size === 0) return;
-
-    state.isSaving = true;
-    updateSyncUI();
-    const keys = Array.from(state.dirtyFiles);
-    try {
-      for (const key of keys) {
-        let updatedMeta = null;
-        if (key === "settings") {
-          updatedMeta = await saveSingleFileWithConflictCheck(key, "settings.json", state.settings, state.fileMeta.settings, false, null, skipConflictCheck);
-          if (updatedMeta) state.fileMeta.settings = updatedMeta;
-        } else if (key.startsWith("questions:")) {
-          const sid = key.split(":")[1];
-          updatedMeta = await saveSingleFileWithConflictCheck(key, `questions_${sid}.json`, state.questions[sid], state.fileMeta.questions[sid], false, sid, skipConflictCheck);
-          if (updatedMeta) state.fileMeta.questions[sid] = updatedMeta;
-        } else if (key.startsWith("progress:")) {
-          const sid = key.split(":")[1];
-          updatedMeta = await saveSingleFileWithConflictCheck(key, `progress_${sid}.json`, state.progress[sid], state.fileMeta.progress[sid], true, sid, skipConflictCheck);
-          if (updatedMeta) state.fileMeta.progress[sid] = updatedMeta;
-        }
-        if (updatedMeta === null) {
-          state.isSaving = false;
-          updateSyncUI();
-          return;
-        }
-        state.dirtyFiles.delete(key);
-      }
-      state.lastSyncTime = new Date();
-      setBanner(null, "");
-    } catch (err) {
-      console.error("Save failed:", err);
-      if (err.message === "AUTH_EXPIRED") {
-        setBanner("error", "<strong>로그인 만료:</strong> 변경사항은 메모리에 유지 중입니다. 재로그인 후 <strong>지금 저장</strong>을 눌러주세요.", [
-          { label: "재로그인", primary: true, onClick: () => requestDriveAuth(true) }
-        ]);
-      } else {
-        setBanner("warn", `저장 중 오류가 발생했습니다(${escHtml(err.message)}).`, [
-          { label: "다시 저장", primary: true, onClick: () => flushDirtyFiles() }
-        ]);
-      }
-    } finally {
-      state.isSaving = false;
-      updateSyncUI();
-    }
-  }
-
-  function openConflictModal(conflict) {
-    state.pendingConflict = conflict;
-    document.getElementById("conflictMessage").textContent =
-      `다른 기기나 탭에서 '${conflict.fileName}' 파일이 먼저 수정되었습니다. 데이터 보호를 위해 선택하세요.`;
-    document.getElementById("conflictDetail").textContent =
-      `파일: ${conflict.fileName}\n원격 수정시각: ${conflict.remoteTime} (기록 ${conflict.remoteCount}개)\n현재 탭 기준시각: ${conflict.localTime} (기록 ${conflict.localCount}개)`;
-    openModal("modalConflict");
-  }
-
-  function resolveConflictPull() {
-    const c = state.pendingConflict;
-    if (!c) return;
-    if (c.key === "settings") {
-      state.settings = Object.assign({}, state.settings, c.remoteJson);
-      state.fileMeta.settings = { id: c.metaObj.id, modifiedTime: c.remoteTime };
-    } else if (c.isProgress) {
-      state.progress[c.sid] = {
-        attempts: c.remoteJson.attempts || {},
-        dailyHistory: c.remoteJson.dailyHistory || {},
-        lastBackupDate: c.remoteJson.lastBackupDate || ""
-      };
-      state.fileMeta.progress[c.sid] = { id: c.metaObj.id, modifiedTime: c.remoteTime, count: c.remoteCount };
-    } else if (c.key.startsWith("questions:")) {
-      state.questions[c.sid] = Array.isArray(c.remoteJson) ? c.remoteJson : state.questions[c.sid];
-      state.fileMeta.questions[c.sid] = { id: c.metaObj.id, modifiedTime: c.remoteTime, count: c.remoteCount };
-    }
-    state.dirtyFiles.delete(c.key);
-    state.pendingConflict = null;
-    closeModal("modalConflict");
-    updateSyncUI();
-    renderAll();
-    showToast("드라이브 최신 기록을 불러왔습니다.");
-  }
-
-  async function resolveConflictOverwrite() {
-    const c = state.pendingConflict;
-    if (!c) return;
-    try {
-      if (state.backupFolderId) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        await createJsonFile(state.backupFolderId, `conflict_backup_${stamp}_${c.fileName}`, c.remoteJson);
-      }
-      state.pendingConflict = null;
-      closeModal("modalConflict");
-      await flushDirtyFiles(true);
-      showToast("원격 백업 후 현재 내용으로 덮어썼습니다.");
-    } catch (e) {
-      showToast("백업/덮어쓰기 실패: " + e.message);
-    }
-  }
-
-  // --- GIS OAuth 2.0 ---
-  function initTokenClient() {
-    if (!window.google || !window.google.accounts || !window.google.accounts.oauth2 || !state.clientId) return false;
-    state.tokenClient = window.google.accounts.oauth2.initTokenClient({
-      client_id: state.clientId,
-      scope: state.scopes,
-      callback: (resp) => {
-        if (resp.error) {
-          setBanner("error", `Google 인증 실패: ${escHtml(resp.error)}`);
-          return;
-        }
-        state.accessToken = resp.access_token;
-        state.tokenExpiresAt = Date.now() + (resp.expires_in || 3500) * 1000;
-        hydrateFromDrive();
-      }
-    });
-    return true;
-  }
-
-  function requestDriveAuth(forceConsent = false) {
-    if (!state.clientId) { openSettingsModal(); showToast("Google OAuth Client ID를 입력하세요."); return; }
-    if (forceConsent) {
-      state.scopes = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly";
-      state.tokenClient = null;
-    }
-    if (!initTokenClient()) {
-      setBanner("warn", "Google 로그인 스크립트(GIS)를 불러오지 못했습니다. 배포된 HTTPS 주소에서 접속 중인지 확인하세요.");
-      return;
-    }
-    state.tokenClient.requestAccessToken({ prompt: forceConsent ? "consent" : "" });
-  }
-
-  // === v2.2: Google Drive 파일 브라우저 (.pdf / .zip + 스트리밍 진행률 + 취소 + 명확한 오류 안내) ===
-  function formatMB(bytes) {
-    const n = Number(bytes) || 0;
-    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function clearDriveBrowserError() {
-    const errEl = document.getElementById("driveBrowserError");
-    if (errEl) {
-      errEl.classList.add("hidden");
-      errEl.innerHTML = "";
-    }
-  }
-
-  function showDriveBrowserError(message, needsReauth = false) {
-    const errEl = document.getElementById("driveBrowserError");
-    if (errEl) {
-      errEl.classList.remove("hidden");
-      errEl.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
-        <span>${escHtml(message)}</span>
-        ${needsReauth ? `<button id="btnDriveBrowserReauth" class="btn btn-xs btn-primary">읽기 권한 포함 재연결</button>` : ""}
-      </div>`;
-      const reauthBtn = errEl.querySelector("#btnDriveBrowserReauth");
-      if (reauthBtn) {
-        reauthBtn.addEventListener("click", () => requestDriveAuth(true));
-      }
-    }
-    const statusEl = document.getElementById("driveBrowserStatus");
-    if (statusEl) statusEl.textContent = `오류: ${message}`;
-    state.converter.statusText = `오류: ${message}`;
-    const convStatus = document.getElementById("convStatusText");
-    if (convStatus) convStatus.textContent = state.converter.statusText;
-  }
-
-  function updateDriveDownloadProgress(labelText, pct) {
-    const panel = document.getElementById("driveDownloadPanel");
-    const lbl = document.getElementById("driveDownloadLabel");
-    const bar = document.getElementById("driveDownloadBar");
-    if (panel) panel.classList.remove("hidden");
-    if (lbl) lbl.textContent = labelText;
-    if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
-    state.converter.statusText = labelText;
-    const convStatus = document.getElementById("convStatusText");
-    if (convStatus) convStatus.textContent = labelText;
-  }
-
-  function hideDriveDownloadProgress() {
-    const panel = document.getElementById("driveDownloadPanel");
-    if (panel) panel.classList.add("hidden");
-  }
-
-  function classifyDriveError(err) {
-    const status = err && err.status;
-    const msg = (err && err.message) || String(err || "알 수 없는 오류");
-    if (err && err.name === "AbortError") {
-      return { aborted: true, needsReauth: false, message: "다운로드가 취소되었습니다." };
-    }
-    if (status === 401 || status === 403 || msg === "AUTH_EXPIRED" || msg === "AUTH_REQUIRED" || /DRIVE_HTTP_40[13]/.test(msg)) {
-      return {
-        aborted: false,
-        needsReauth: true,
-        message: "Google Drive 읽기 권한이 부족하거나 토큰이 만료됐습니다. [읽기 권한 포함 재연결]을 눌러주세요."
-      };
-    }
-    return {
-      aborted: false,
-      needsReauth: false,
-      message: `파일 불러오기 오류 (${msg})`
-    };
-  }
-
-  function cancelActiveDriveDownload() {
-    if (state.driveBrowser.abortController) {
-      try { state.driveBrowser.abortController.abort(); } catch (e) { /* ignore */ }
-      state.driveBrowser.abortController = null;
-    }
-    state.driveBrowser.downloading = false;
-    hideDriveDownloadProgress();
-    const statusEl = document.getElementById("driveBrowserStatus");
-    if (statusEl) statusEl.textContent = "다운로드가 취소되었습니다.";
-  }
-
-  async function downloadDriveFileWithProgress(fileId, fileName, totalSizeHint, onProgress) {
-    if (!state.accessToken) {
-      const err = new Error("AUTH_REQUIRED");
-      err.status = 401;
-      throw err;
-    }
-    if (state.driveBrowser.abortController) {
-      try { state.driveBrowser.abortController.abort(); } catch (e) { /* ignore */ }
-    }
-    const controller = new AbortController();
-    state.driveBrowser.abortController = controller;
-    state.driveBrowser.downloading = true;
-
-    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
-    try {
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${state.accessToken}` },
-        signal: controller.signal
-      });
-
-      if (res.status === 401 || res.status === 403) {
-        const body = await res.text().catch(() => "");
-        if (res.status === 401) state.accessToken = null;
-        const err = new Error(`DRIVE_HTTP_${res.status}: ${body.slice(0, 180)}`);
-        err.status = res.status;
-        throw err;
-      }
-      if (!res.ok) {
-        const body = await res.text().catch(() => "");
-        const err = new Error(`DRIVE_HTTP_${res.status}: ${body.slice(0, 180)}`);
-        err.status = res.status;
-        throw err;
-      }
-
-      const headerLen = Number(res.headers && res.headers.get ? res.headers.get("content-length") : 0) || 0;
-      const totalBytes = headerLen > 0 ? headerLen : (Number(totalSizeHint) || 0);
-
-      if (res.body && typeof res.body.getReader === "function") {
-        const reader = res.body.getReader();
-        const chunks = [];
-        let received = 0;
-        let lastUi = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength) {
-            chunks.push(value);
-            received += value.byteLength;
-            const now = Date.now();
-            if (now - lastUi >= 80) {
-              lastUi = now;
-              const pct = totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 0;
-              const label = totalBytes > 0
-                ? `${fileName}: ${formatMB(received)} / ${formatMB(totalBytes)} (${pct}%)`
-                : `${fileName}: ${formatMB(received)} 다운로드 중...`;
-              if (onProgress) onProgress(label, pct, received, totalBytes);
-            }
-          }
-        }
-
-        const out = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) {
-          out.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        if (onProgress) {
-          const finalTotal = totalBytes > 0 ? totalBytes : received;
-          onProgress(`${fileName}: ${formatMB(received)} / ${formatMB(finalTotal)} (100%)`, 100, received, finalTotal);
-        }
-        return out;
-      }
-
-      // Fallback for environments without ReadableStream getReader()
-      const buf = await res.arrayBuffer();
-      const out = new Uint8Array(buf);
-      if (onProgress) {
-        onProgress(`${fileName}: ${formatMB(out.byteLength)} / ${formatMB(out.byteLength)} (100%)`, 100, out.byteLength, out.byteLength);
-      }
-      return out;
-    } finally {
-      if (state.driveBrowser.abortController === controller) {
-        state.driveBrowser.abortController = null;
-      }
-      state.driveBrowser.downloading = false;
-    }
-  }
-
-  async function openDriveBrowser(purpose) {
-    state.driveBrowser.purpose = purpose || "viewer";
-    const titleEl = document.getElementById("driveBrowserTitle");
-    const noteEl = document.getElementById("driveBrowserTargetNote");
-    if (state.driveBrowser.purpose === "converter") {
-      titleEl.textContent = "드라이브 변환기: PDF / ZIP 선택";
-      noteEl.innerHTML = `Google Drive의 <code>.pdf</code> 또는 <code>.zip</code>(Flexcil 백업 등)을 메모리로 직접 열어 OCR 텍스트 추출 및 노란 형광펜(강사풀이) 감지를 수행합니다.`;
-    } else {
-      titleEl.textContent = `${SUBJECT_LABELS[state.activeSubject]} — 드라이브 PDF 연결`;
-      noteEl.innerHTML = `기존 Google Drive의 <code>.pdf</code>를 선택하면 <code>settings.json</code>에 <code>fileId</code>가 자동 저장되어 다음 접속 때 바로 열립니다.`;
-    }
-    clearDriveBrowserError();
-    hideDriveDownloadProgress();
-    document.getElementById("zipEntryPanel").classList.add("hidden");
-    openModal("modalDriveBrowser");
-    if (!state.accessToken) {
-      document.getElementById("driveBrowserStatus").textContent = "먼저 상단의 'Drive 연결' 버튼으로 Google 로그인하세요.";
-      document.getElementById("driveBrowserList").innerHTML = `<div class="muted" style="padding:18px;text-align:center;">Google Drive 로그인 후 파일 목록을 불러올 수 있습니다.</div>`;
-      return;
-    }
-    await fetchDrivePdfZipList();
-  }
-
-  async function fetchDrivePdfZipList() {
-    const statusEl = document.getElementById("driveBrowserStatus");
-    const listEl = document.getElementById("driveBrowserList");
-    clearDriveBrowserError();
-    statusEl.textContent = "Drive에서 .pdf / .zip 파일 목록 조회 중...";
-    listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;">불러오는 중...</div>`;
-    try {
-      const q = "(mimeType = 'application/pdf' or mimeType = 'application/zip' or mimeType = 'application/x-zip-compressed' or name contains '.zip' or name contains '.pdf') and trashed = false";
-      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=80`;
-      const res = await driveFetch(url);
-      const data = await res.json();
-      state.driveBrowser.files = Array.isArray(data.files) ? data.files : [];
-      renderDriveBrowserList();
-    } catch (e) {
-      const info = classifyDriveError(e);
-      showDriveBrowserError(info.message, info.needsReauth);
-      listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;">목록을 불러오지 못했습니다. 위 안내의 재연결 버튼 또는 네트워크를 확인하세요.</div>`;
-    }
-  }
-
-  function renderDriveBrowserList() {
-    const kw = (document.getElementById("driveSearchInput").value || "").trim().toLowerCase();
-    const statusEl = document.getElementById("driveBrowserStatus");
-    const listEl = document.getElementById("driveBrowserList");
-    const items = state.driveBrowser.files.filter((f) => !kw || f.name.toLowerCase().includes(kw));
-    statusEl.textContent = `총 ${items.length}개 파일 (.pdf / .zip)`;
-    if (items.length === 0) {
-      listEl.innerHTML = `<div class="muted" style="padding:16px;text-align:center;">조건에 맞는 파일이 없습니다.</div>`;
-      return;
-    }
-    listEl.innerHTML = items.map((f) => {
-      const isZip = f.name.toLowerCase().endsWith(".zip") || (f.mimeType || "").includes("zip");
-      const dateStr = f.modifiedTime ? f.modifiedTime.slice(0, 10) : "-";
-      return `<div class="drive-file-row">
-        <div class="drive-file-info">
-          <div class="drive-file-name">${isZip ? "📦" : "📄"} ${escHtml(f.name)}</div>
-          <div class="drive-file-meta">${formatBytes(f.size)} · 수정 ${dateStr}</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-shrink:0;">
-          <button class="btn btn-xs ${isZip ? "" : "btn-primary"}" data-pick-id="${f.id}" data-pick-name="${escHtml(f.name)}" data-pick-zip="${isZip ? "1" : "0"}" data-pick-size="${f.size || 0}">
-            ${isZip ? "ZIP 열기" : state.driveBrowser.purpose === "converter" ? "변환기로 열기" : "뷰어 연결"}
-          </button>
-        </div>
-      </div>`;
-    }).join("");
-
-    listEl.querySelectorAll("[data-pick-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const fileId = btn.dataset.pickId;
-        const name = btn.dataset.pickName;
-        const isZip = btn.dataset.pickZip === "1";
-        const size = Number(btn.dataset.pickSize) || 0;
-        if (isZip) handleOpenDriveZip(fileId, name, size);
-        else handlePickDrivePdf(fileId, name, size);
-      });
-    });
-  }
-
-  async function handlePickDrivePdf(fileId, fileName, sizeBytes = 0) {
-    clearDriveBrowserError();
-    const statusEl = document.getElementById("driveBrowserStatus");
-    if (statusEl) statusEl.textContent = `${fileName} 다운로드 시작...`;
-    updateDriveDownloadProgress(`${fileName}: 0.0 MB / ${formatMB(sizeBytes)} (0%)`, 0);
-
-    try {
-      const bytes = await downloadDriveFileWithProgress(fileId, fileName, sizeBytes, (label, pct) => {
-        updateDriveDownloadProgress(label, pct);
-        if (statusEl) statusEl.textContent = label;
-      });
-      hideDriveDownloadProgress();
-      closeModal("modalDriveBrowser");
-
-      if (state.driveBrowser.purpose === "converter") {
-        await loadConverterPdfFromBytes(bytes, fileName, fileId);
-        state.activeMode = "converter";
-        renderStudyPane();
-        showToast("변환기에 PDF 로드 완료");
-      } else {
-        const sid = state.activeSubject;
-        state.settings.pdfs[sid] = {
-          fileId,
-          fileName,
-          offset: Number(document.getElementById("pdfOffsetInput").value) || 0
-        };
-        markDirty("settings");
-        await loadPdfFromBytes(bytes, fileName);
-        showToast(`${SUBJECT_LABELS[sid]} PDF 연결 완료`);
-        if (window.innerWidth < 900) switchMobilePane("panePdf");
-      }
-    } catch (e) {
-      hideDriveDownloadProgress();
-      const info = classifyDriveError(e);
-      if (info.aborted) {
-        if (statusEl) statusEl.textContent = info.message;
-        showToast(info.message);
-        return;
-      }
-      showDriveBrowserError(info.message, info.needsReauth);
-      showToast(info.message);
-    }
-  }
-
-  async function handleOpenDriveZip(fileId, fileName, sizeBytes = 0) {
-    clearDriveBrowserError();
-    if (!window.JSZip) {
-      showDriveBrowserError("JSZip 라이브러리를 불러오지 못했습니다. 페이지를 새로고침하거나 네트워크 상태를 확인하세요.", false);
-      return;
-    }
-    const zipPanel = document.getElementById("zipEntryPanel");
-    const zipTitle = document.getElementById("zipEntryTitle");
-    const zipWarn = document.getElementById("zipEntryWarn");
-    const zipList = document.getElementById("zipEntryList");
-    const statusEl = document.getElementById("driveBrowserStatus");
-
-    zipPanel.classList.remove("hidden");
-    zipTitle.textContent = `📦 ${fileName} 다운로드 중...`;
-    zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">Google Drive에서 ZIP을 스트리밍으로 불러오는 중입니다... (${formatBytes(sizeBytes)})</div>`;
-
-    const isBig = sizeBytes > 300 * 1024 * 1024;
-    if (isBig) {
-      zipWarn.classList.remove("hidden");
-      zipWarn.innerHTML = `<strong>대용량 ZIP 안내 (${formatBytes(sizeBytes)}):</strong> 300MB가 넘는 ZIP 파일은 모바일 브라우저 RAM 한계로 중단될 수 있습니다. PC 브라우저 탭에서 여는 것을 권장합니다.`;
-    } else {
-      zipWarn.classList.add("hidden");
-    }
-
-    updateDriveDownloadProgress(`${fileName}: 0.0 MB / ${formatMB(sizeBytes)} (0%)`, 0);
-
-    try {
-      const u8Zip = await downloadDriveFileWithProgress(fileId, fileName, sizeBytes, (label, pct) => {
-        updateDriveDownloadProgress(label, pct);
-        zipTitle.textContent = `📦 ${label}`;
-        if (statusEl) statusEl.textContent = label;
-      });
-
-      zipTitle.textContent = `📦 ${fileName} 압축 목록 분석 중...`;
-      updateDriveDownloadProgress(`${fileName}: ZIP 목록 분석 중...`, 100);
-      const zip = await window.JSZip.loadAsync(u8Zip);
-      hideDriveDownloadProgress();
-
-      state.driveBrowser.activeZipInstance = zip;
-      state.driveBrowser.activeZipName = fileName;
-      state.driveBrowser.activeZipSize = sizeBytes;
-
-      const pdfEntries = [];
-      zip.forEach((relPath, entry) => {
-        if (!entry.dir && relPath.toLowerCase().endsWith(".pdf")) {
-          pdfEntries.push({ path: relPath, entry });
-        }
-      });
-
-      zipTitle.textContent = `📦 ${fileName} 내 PDF (${pdfEntries.length}개)`;
-      if (statusEl) statusEl.textContent = `${fileName} 분석 완료 (PDF ${pdfEntries.length}개)`;
-      if (pdfEntries.length === 0) {
-        zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">ZIP 내부에 PDF 파일이 없습니다.</div>`;
-        return;
-      }
-
-      zipList.innerHTML = pdfEntries.map((item, idx) => `
-        <div class="drive-file-row">
-          <div class="drive-file-info">
-            <div class="drive-file-name">📄 ${escHtml(item.path)}</div>
-          </div>
-          <div style="display:flex;gap:5px;flex-shrink:0;">
-            <button class="btn btn-xs" data-zip-idx="${idx}" data-zip-act="viewer">뷰어로</button>
-            <button class="btn btn-xs btn-primary" data-zip-idx="${idx}" data-zip-act="converter">변환기로</button>
-          </div>
-        </div>
-      `).join("");
-
-      zipList.querySelectorAll("[data-zip-idx]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const item = pdfEntries[Number(btn.dataset.zipIdx)];
-          const act = btn.dataset.zipAct;
-          try {
-            updateDriveDownloadProgress(`${item.path} 압축 해제 중...`, 50);
-            const u8 = await item.entry.async("uint8array");
-            const baseName = item.path.split("/").pop();
-            hideDriveDownloadProgress();
-            closeModal("modalDriveBrowser");
-            if (act === "converter") {
-              await loadConverterPdfFromBytes(u8, baseName, "");
-              state.activeMode = "converter";
-              renderStudyPane();
-              showToast("ZIP 내부 PDF를 변환기에 로드했습니다.");
-            } else {
-              await loadPdfFromBytes(u8, baseName);
-              showToast("ZIP 내부 PDF를 뷰어에 로드했습니다. (앱 폴더 연결 버튼으로 Drive 저장 가능)");
-              if (window.innerWidth < 900) switchMobilePane("panePdf");
-            }
-          } catch (err) {
-            hideDriveDownloadProgress();
-            showDriveBrowserError("ZIP 내부 PDF 추출 실패: " + err.message, false);
-            showToast("ZIP 내부 PDF 추출 실패: " + err.message);
-          }
-        });
-      });
-    } catch (e) {
-      hideDriveDownloadProgress();
-      const info = classifyDriveError(e);
-      if (info.aborted) {
-        zipTitle.textContent = `📦 ${fileName} 다운로드 취소됨`;
-        zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">다운로드가 취소되었습니다.</div>`;
-        showToast(info.message);
-        return;
-      }
-      zipTitle.textContent = `📦 ${fileName} 열기 실패`;
-      zipList.innerHTML = `<div class="muted" style="padding:14px;text-align:center;">오류: ${escHtml(info.message)}</div>`;
-      showDriveBrowserError(info.message, info.needsReauth);
-    }
-  }
-
-  // === v2.2: 법필문 I OCR PDF → questions_labor1.json 변환기 ===
-  async function loadConverterPdfFromBytes(bytes, fileName, sourceFileId = "") {
-    if (!window.pdfjsLib) {
-      const msg = "PDF.js 라이브러리를 불러오지 못했습니다.";
-      state.converter.statusText = `오류: ${msg}`;
-      showToast(msg);
-      return;
-    }
-    if (window.pdfjsLib.GlobalWorkerOptions && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-    }
-    if (state.converter.doc) {
-      try { await state.converter.doc.destroy(); } catch (e) { /* ignore */ }
-    }
-    const doc = await window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
-    state.converter.doc = doc;
-    state.converter.numPages = doc.numPages;
-    state.converter.sourceName = fileName;
-    state.converter.sourceFileId = sourceFileId;
-    state.converter.startPage = Math.min(10, doc.numPages);
-    state.converter.endPage = Math.min(30, doc.numPages);
-    state.converter.offset = Number(state.settings.pdfs[state.activeSubject]?.offset) || 0;
-    state.converter.statusText = `준비 완료: ${fileName} (총 ${doc.numPages}페이지)`;
-  }
-
-  function isRgbYellow(rgbArr, sensitivityPct) {
-    if (!rgbArr || rgbArr.length < 3) return false;
-    const scale = rgbArr[0] <= 1 && rgbArr[1] <= 1 && rgbArr[2] <= 1 ? 255 : 1;
-    const r = rgbArr[0] * scale;
-    const g = rgbArr[1] * scale;
-    const b = rgbArr[2] * scale;
-    const maxB = 140 + (sensitivityPct - 35) * 1.1;
-    return r >= 195 && g >= 180 && b <= Math.max(70, Math.min(200, maxB)) && Math.abs(r - g) < 55;
-  }
-
-  async function detectYellowOnPage(page, useAnnot, usePixel, sensitivity) {
-    let annotHit = false;
-    let yellowRatio = 0;
-
-    if (useAnnot) {
-      try {
-        const annots = await page.getAnnotations();
-        annotHit = annots.some((a) => {
-          const st = String(a.subtype || "").toLowerCase();
-          if (st !== "highlight" && st !== "ink" && st !== "squiggly") return false;
-          return isRgbYellow(a.color, sensitivity);
-        });
-      } catch (e) { /* ignore */ }
-    }
-
-    if (usePixel && !annotHit) {
-      try {
-        const vp = page.getViewport({ scale: 0.25 });
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.floor(vp.width));
-        canvas.height = Math.max(1, Math.floor(vp.height));
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
-        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-        let yellowPx = 0;
-        const totalPx = canvas.width * canvas.height;
-        const maxB = Math.max(70, Math.min(200, 145 + (sensitivity - 35) * 1.1));
-        for (let i = 0; i < data.length; i += 4) {
-          const r = data[i], g = data[i + 1], b = data[i + 2];
-          if (r >= 200 && g >= 190 && b <= maxB && r - b >= 65 && g - b >= 50) {
-            yellowPx++;
-          }
-        }
-        yellowRatio = (yellowPx / Math.max(1, totalPx)) * 100;
-      } catch (e) { /* ignore */ }
-    }
-
-    const thresholdRatio = Math.max(0.18, 1.2 - sensitivity * 0.012);
-    return {
-      isInstructor: annotHit || yellowRatio >= thresholdRatio,
-      reason: annotHit ? "Highlight 주석" : yellowRatio >= thresholdRatio ? `노란 픽셀 ${yellowRatio.toFixed(2)}%` : ""
-    };
-  }
-
-  function splitPageLinesToStatements(rawText) {
-    // 번호 매기기(01, 1., ① 등) 또는 문장 마침표 기준 지문 후보 추출
-    const normalized = rawText.replace(/\s+/g, " ").trim();
-    if (!normalized) return [];
-    const chunks = normalized.split(/(?=(?:\b\d{1,3}[\.\)]\s)|[①②③④⑤])/g).map((s) => s.trim());
-    return chunks.filter((c) => c.length >= 22 && c.length <= 420);
-  }
-
-  async function runConverterExtraction() {
-    const c = state.converter;
-    if (!c.doc) { showToast("먼저 드라이브에서 PDF/ZIP을 선택하세요."); return; }
-    if (c.running && !c.paused) return;
-
-    c.startPage = Math.max(1, Math.min(c.numPages, Number(document.getElementById("convStartPage").value) || 1));
-    c.endPage = Math.max(c.startPage, Math.min(c.numPages, Number(document.getElementById("convEndPage").value) || c.startPage));
-    c.offset = Number(document.getElementById("convOffset").value) || 0;
-    c.useAnnotCheck = document.getElementById("convUseAnnot").checked;
-    c.usePixelCheck = document.getElementById("convUsePixel").checked;
-    c.yellowThreshold = Number(document.getElementById("convYellowSens").value) || 35;
-
-    c.running = true;
-    c.paused = false;
-    c.cancelled = false;
-    if (c.currentPage < c.startPage || c.currentPage > c.endPage) {
-      c.currentPage = c.startPage;
-      c.extracted = [];
-    }
-    renderStudyPane();
-
-    for (let p = c.currentPage; p <= c.endPage; p++) {
-      if (c.cancelled) {
-        c.statusText = `취소됨 (p.${p}에서 중지)`;
-        break;
-      }
-      while (c.paused && !c.cancelled) {
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      if (c.cancelled) break;
-
-      c.currentPage = p;
-      c.statusText = `추출 중: PDF p.${p} / ${c.endPage} ...`;
-      const bar = document.getElementById("convProgressFill");
-      const stEl = document.getElementById("convStatusText");
-      if (bar) bar.style.width = `${Math.round(((p - c.startPage + 1) / (c.endPage - c.startPage + 1)) * 100)}%`;
-      if (stEl) stEl.textContent = c.statusText;
-
-      const page = await c.doc.getPage(p);
-      const tc = await page.getTextContent();
-      const rawText = tc.items.map((it) => it.str).join(" ");
-      const detect = await detectYellowOnPage(page, c.useAnnotCheck, c.usePixelCheck, c.yellowThreshold);
-      const printedPage = Math.max(1, p - c.offset);
-      const tocMap = mapPrintedPageToToc(state.activeSubject, printedPage);
-      const stmts = splitPageLinesToStatements(rawText);
-
-      stmts.slice(0, 12).forEach((stmt) => {
-        const prefix = state.activeSubject === "labor1" ? "l1" : state.activeSubject.slice(0, 2);
-        const stableId = `${prefix}-p${printedPage}-${shortHash(stmt)}`;
-        if (c.extracted.some((x) => x.id === stableId)) return;
-        const oxMatch = stmt.match(/[\[\(]\s*([OXox])\s*[\]\)]\s*$/);
-        c.extracted.push({
-          id: stableId,
-          chapterId: tocMap.chapterId,
-          themeId: tocMap.themeId,
-          page: printedPage,
-          pdfPage: p,
-          statement: stmt.replace(/[\[\(]\s*[OXox]\s*[\]\)]\s*$/, "").trim(),
-          answer: oxMatch ? oxMatch[1].toUpperCase() : "?",
-          explanation: "",
-          instructor: detect.isInstructor,
-          detectReason: detect.reason,
-          tags: detect.isInstructor ? ["강사풀이", "OCR"] : ["OCR"]
-        });
-      });
-
-      // UI 응답성 양보
-      await new Promise((r) => setTimeout(r, 10));
-    }
-
-    c.running = false;
-    c.paused = false;
-    if (!c.cancelled) {
-      c.statusText = `추출 완료: ${c.extracted.length}개 문항 후보 (강사풀이 ${c.extracted.filter((x) => x.instructor).length}개)`;
-    }
-    renderStudyPane();
-  }
-
-  async function saveConverterToDrive() {
-    const c = state.converter;
-    if (c.extracted.length === 0) { showToast("저장할 추출 문항이 없습니다."); return; }
-    if (state.hydrationState !== "hydrated" || !state.accessToken) {
-      showToast("Google Drive 연결 완료(hydrated) 후 저장할 수 있습니다.");
-      return;
-    }
-
-    const sid = state.activeSubject;
-    const existingList = state.questions[sid] || [];
-    const byId = new Map(existingList.map((q) => [q.id, q]));
-    let added = 0;
-    let updated = 0;
-
-    c.extracted.forEach((item) => {
-      const normalizedAnswer = item.answer === "O" || item.answer === "X" ? item.answer : "O";
-      const tags = item.instructor
-        ? Array.from(new Set([...(item.tags || []), "강사풀이"]))
-        : (item.tags || []).filter((t) => t !== "강사풀이");
-
-      if (byId.has(item.id)) {
-        // 기존 문항은 수동 편집(검증된 O/X 정답, 해설, 문장)을 보존하고 태그/강사풀이 여부만 안전 병합
-        const prev = byId.get(item.id);
-        prev.tags = Array.from(new Set([...(prev.tags || []), ...tags]));
-        if (item.instructor && !prev.instructor) {
-          prev.instructor = true;
-          updated++;
-        }
-      } else {
-        existingList.push({
-          id: item.id,
-          chapterId: item.chapterId,
-          themeId: item.themeId,
-          page: item.page,
-          statement: item.statement,
-          answer: normalizedAnswer,
-          explanation: item.explanation || (item.answer === "?" ? "[확인 필요] OCR 추출 직후 정답(O/X)을 검수하세요." : ""),
-          instructor: !!item.instructor,
-          tags
-        });
-        byId.set(item.id, existingList[existingList.length - 1]);
-        added++;
-      }
-    });
-
-    state.questions[sid] = existingList;
-    markDirty(`questions:${sid}`);
-    await flushDirtyFiles();
-    rebuildQuizQueue(true);
-    renderAll();
-    showToast(`Drive 저장 완료! 신규 ${added}개 추가 · 기존 ${updated}개 병합 (학습 기록 안전 보존)`);
-  }
-
-  function renderConverterHtml() {
-    const c = state.converter;
-    const list = c.onlyInstructor ? c.extracted.filter((x) => x.instructor) : c.extracted;
-    const pct = c.endPage >= c.startPage && c.currentPage >= c.startPage
-      ? Math.min(100, Math.round(((c.currentPage - c.startPage + 1) / (c.endPage - c.startPage + 1)) * 100))
-      : 0;
-
-    return `
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          <div>
-            <strong>드라이브 변환기 (PDF / ZIP → <code>questions_${escHtml(state.activeSubject)}.json</code>)</strong>
-            <div class="muted" style="font-size:12px;">PC 다운로드 없이 Drive 파일에서 직접 추출하고 기존 문제·학습 기록과 안전 병합합니다.</div>
-          </div>
-          <button id="btnConvBrowseDrive" class="btn btn-primary btn-sm">드라이브에서 PDF / ZIP 선택</button>
-        </div>
-
-        <div class="status-banner info" style="border-radius:10px;margin-bottom:10px;padding:8px 10px;font-size:12.5px;">
-          <div id="convStatusText">${escHtml(c.statusText)}</div>
-        </div>
-
-        <div class="converter-grid">
-          <div class="field" style="margin-bottom:0;">
-            <label>추출 PDF 페이지 범위 (권장: 10~30 먼저 테스트)</label>
-            <div class="converter-row">
-              <input id="convStartPage" class="pdf-input-sm" type="number" min="1" max="${c.numPages || 999}" value="${c.startPage}" />
-              <span>~</span>
-              <input id="convEndPage" class="pdf-input-sm" type="number" min="1" max="${c.numPages || 999}" value="${c.endPage}" />
-              <span class="muted" style="font-size:12px;">/ ${c.numPages || "-"}쪽</span>
-            </div>
-          </div>
-          <div class="field" style="margin-bottom:0;">
-            <label>오프셋 (PDF 페이지 - 인쇄 쪽수)</label>
-            <div class="converter-row">
-              <input id="convOffset" class="pdf-input-sm" type="number" value="${c.offset}" />
-              <span class="muted" style="font-size:11.5px;">목차 자동 매핑 기준</span>
-            </div>
-          </div>
-        </div>
-
-        <div style="margin:10px 0;padding:10px;background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;font-size:12.5px;">
-          <div style="font-weight:700;margin-bottom:6px;">노란 형광펜(강사풀이) 자동 감지 (듀얼 모드)</div>
-          <div class="converter-row" style="margin-bottom:6px;">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
-              <input id="convUseAnnot" type="checkbox" ${c.useAnnotCheck ? "checked" : ""} /> Highlight/Ink 주석 검사
-            </label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
-              <input id="convUsePixel" type="checkbox" ${c.usePixelCheck ? "checked" : ""} /> 캔버스 노란 픽셀 샘플링
-            </label>
-          </div>
-          <div class="converter-row">
-            <span class="muted">민감도:</span>
-            <input id="convYellowSens" type="range" min="10" max="80" value="${c.yellowThreshold}" style="width:140px;" />
-            <span id="convYellowSensVal" class="mono">${c.yellowThreshold}</span>
-          </div>
-        </div>
-
-        <div class="progress-track" style="margin-bottom:10px;"><div id="convProgressFill" class="progress-fill" style="width:${pct}%"></div></div>
-
-        <div class="converter-row">
-          <button id="btnConvStart" class="btn btn-primary btn-sm" ${!c.doc || (c.running && !c.paused) ? "disabled" : ""}>추출 시작</button>
-          <button id="btnConvPause" class="btn btn-sm" ${!c.running ? "disabled" : ""}>${c.paused ? "재개" : "일시정지"}</button>
-          <button id="btnConvCancel" class="btn btn-sm" ${!c.running ? "disabled" : ""}>취소</button>
-          <button id="btnConvSaveDrive" class="btn btn-primary btn-sm" style="margin-left:auto;" ${c.extracted.length === 0 ? "disabled" : ""}>
-            구글 드라이브에 바로 저장 (questions_${escHtml(state.activeSubject)}.json)
-          </button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-          <strong>추출 결과 검수 (${list.length} / ${c.extracted.length}건)</strong>
-          <label style="font-size:12.5px;display:flex;align-items:center;gap:5px;cursor:pointer;">
-            <input id="convOnlyInstructor" type="checkbox" ${c.onlyInstructor ? "checked" : ""} /> 강사풀이만 보기
-          </label>
-        </div>
-        ${list.length === 0
-          ? `<div class="muted" style="text-align:center;padding:18px;font-size:13px;">추출된 문항이 없습니다. 드라이브에서 PDF/ZIP을 선택한 뒤 <strong>추출 시작</strong>을 눌러주세요.</div>`
-          : list.slice(0, 60).map((item) => `
-            <div class="extracted-card ${item.instructor ? "instructor" : ""}" data-ex-id="${item.id}">
-              <div class="extracted-head">
-                <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
-                  <span class="chip">${escHtml(getThemeLabel(state.activeSubject, item.themeId))}</span>
-                  <span class="chip">p.${item.page} (PDF ${item.pdfPage})</span>
-                  <span class="mono muted">${escHtml(item.id)}</span>
-                  ${item.detectReason ? `<span class="chip warn">${escHtml(item.detectReason)}</span>` : ""}
-                </div>
-                <div style="display:flex;gap:4px;">
-                  <button class="btn btn-xs ${item.instructor ? "btn-primary" : ""}" data-toggle-inst="${item.id}">${item.instructor ? "★ 강사풀이" : "☆ 강사풀이"}</button>
-                  <button class="btn btn-xs ${item.answer === "O" ? "btn-primary" : ""}" data-set-ans="${item.id}" data-val="O">O</button>
-                  <button class="btn btn-xs ${item.answer === "X" ? "btn-primary" : ""}" data-set-ans="${item.id}" data-val="X">X</button>
-                </div>
-              </div>
-              <textarea class="extracted-text" data-edit-stmt="${item.id}">${escHtml(item.statement)}</textarea>
-            </div>
-          `).join("")}
-      </div>
-    `;
-  }
-
-  function bindConverterEvents(root) {
-    const bind = (sel, evt, fn) => { const node = root.querySelector(sel); if (node) node.addEventListener(evt, fn); };
-    bind("#btnConvBrowseDrive", "click", () => openDriveBrowser("converter"));
-    bind("#btnConvStart", "click", runConverterExtraction);
-    bind("#btnConvPause", "click", () => {
-      state.converter.paused = !state.converter.paused;
-      renderStudyPane();
-    });
-    bind("#btnConvCancel", "click", () => {
-      state.converter.cancelled = true;
-    });
-    bind("#btnConvSaveDrive", "click", saveConverterToDrive);
-    bind("#convStartPage", "change", (e) => {
-      state.converter.startPage = Math.max(1, Number(e.target.value) || 1);
-    });
-    bind("#convEndPage", "change", (e) => {
-      state.converter.endPage = Math.max(state.converter.startPage || 1, Number(e.target.value) || 1);
-    });
-    bind("#convOffset", "change", (e) => {
-      state.converter.offset = Number(e.target.value) || 0;
-    });
-    bind("#convUseAnnot", "change", (e) => {
-      state.converter.useAnnotCheck = !!e.target.checked;
-    });
-    bind("#convUsePixel", "change", (e) => {
-      state.converter.usePixelCheck = !!e.target.checked;
-    });
-    bind("#convYellowSens", "input", (e) => {
-      state.converter.yellowThreshold = Number(e.target.value);
-      const valEl = document.getElementById("convYellowSensVal");
-      if (valEl) valEl.textContent = e.target.value;
-    });
-    bind("#convOnlyInstructor", "change", (e) => {
-      state.converter.onlyInstructor = e.target.checked;
-      renderStudyPane();
-    });
-    root.querySelectorAll("[data-toggle-inst]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const it = state.converter.extracted.find((x) => x.id === btn.dataset.toggleInst);
-        if (it) { it.instructor = !it.instructor; renderStudyPane(); }
-      });
-    });
-    root.querySelectorAll("[data-set-ans]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const it = state.converter.extracted.find((x) => x.id === btn.dataset.setAns);
-        if (it) { it.answer = btn.dataset.val; renderStudyPane(); }
-      });
-    });
-    root.querySelectorAll("[data-edit-stmt]").forEach((ta) => {
-      ta.addEventListener("change", () => {
-        const it = state.converter.extracted.find((x) => x.id === ta.dataset.editStmt);
-        if (it) it.statement = ta.value;
-      });
-    });
-  }
-
-  // --- 오늘의 20문제 ---
-  function buildDailyQueue(subjectId) {
-    const qs = state.questions[subjectId] || [];
-    const target = Number(state.settings.dailyTarget) || 20;
-    if (qs.length === 0) return [];
-    const rng = mulberry32(hashSeed(`${todayStr()}::${subjectId}`));
-    const prog = state.progress[subjectId].attempts || {};
-    const buckets = {};
-    qs.forEach((q) => {
-      const key = q.chapterId || "misc";
-      if (!buckets[key]) buckets[key] = [];
-      buckets[key].push(q);
-    });
-    Object.values(buckets).forEach((arr) => {
-      arr.sort((a, b) => {
-        const ra = prog[a.id], rb = prog[b.id];
-        const sA = ra ? (ra.wrong > 0 ? 1 : 0) + (ra.unsure ? 0.5 : 0) - (ra.correct / Math.max(1, ra.total)) * 0.4 : 1.5;
-        const sB = rb ? (rb.wrong > 0 ? 1 : 0) + (rb.unsure ? 0.5 : 0) - (rb.correct / Math.max(1, rb.total)) * 0.4 : 1.5;
-        return Math.abs(sB - sA) > 0.05 ? sB - sA : rng() - 0.5;
-      });
-    });
-    const keys = Object.keys(buckets).sort();
-    const out = [];
-    let round = 0;
-    while (out.length < Math.min(target, qs.length)) {
-      let added = false;
-      for (const k of keys) {
-        if (round < buckets[k].length) {
-          out.push(buckets[k][round]);
-          added = true;
-          if (out.length >= target) break;
-        }
-      }
-      if (!added) break;
-      round++;
-    }
-    return out;
-  }
-
-  function buildWrongQueue(subjectId, filterType) {
-    const qs = state.questions[subjectId] || [];
-    const attempts = state.progress[subjectId].attempts || {};
-    const now = Date.now();
-    return qs.filter((q) => {
-      const r = attempts[q.id];
-      if (!r) return false;
-      if (filterType === "wrong1") return (r.wrong || 0) >= 1;
-      if (filterType === "wrong2") return (r.wrong || 0) >= 2;
-      if (filterType === "unsure") return !!r.unsure;
-      if (filterType === "srs") return r.nextReviewAt && r.nextReviewAt <= now;
-      return false;
-    });
-  }
-
-  function rebuildQuizQueue(resetIdx = true) {
-    const sid = state.activeSubject;
-    let list = [];
-    if (state.selectedThemeFilter) {
-      list = (state.questions[sid] || []).filter((q) => q.themeId === state.selectedThemeFilter.themeId);
-    } else if (state.activeMode === "daily") {
-      list = buildDailyQueue(sid);
-    } else if (state.activeMode === "rapid") {
-      const rng = mulberry32(hashSeed(`rapid::${todayStr()}::${sid}`));
-      list = cloneDeep(state.questions[sid] || []).sort(() => rng() - 0.5);
-    } else if (state.activeMode === "wrong") {
-      list = buildWrongQueue(sid, state.wrongFilter);
-    }
-    state.quizQueue = list;
-    if (resetIdx) { state.quizIndex = 0; state.quizAnswered = false; state.quizChosen = null; }
-  }
-
-  function recordAnswer(question, choice) {
-    if (!question || state.quizAnswered) return;
-    const sid = state.activeSubject;
-    const isCorrect = choice === question.answer;
-    state.quizAnswered = true;
-    state.quizChosen = choice;
-
-    const prog = state.progress[sid];
-    const prev = prog.attempts[question.id] || { total: 0, correct: 0, wrong: 0, unsure: false, streak: 0, lastAnsweredAt: 0, nextReviewAt: 0 };
-    prev.total += 1;
-    if (isCorrect) {
-      prev.correct += 1; prev.streak += 1;
-      prev.nextReviewAt = Date.now() + [1, 3, 7, 14, 30][Math.min(prev.streak - 1, 4)] * 86400000;
-    } else {
-      prev.wrong += 1; prev.streak = 0;
-      prev.nextReviewAt = Date.now() + 86400000;
-    }
-    prev.lastAnsweredAt = Date.now();
-    prog.attempts[question.id] = prev;
-
-    const t = todayStr();
-    if (!prog.dailyHistory[t]) prog.dailyHistory[t] = { solved: 0, correct: 0 };
-    prog.dailyHistory[t].solved += 1;
-    if (isCorrect) prog.dailyHistory[t].correct += 1;
-
-    markDirty(`progress:${sid}`);
-    renderSubjectTabs();
-    renderStudyPane();
-    renderTocPane();
-  }
-
-  function toggleUnsure(questionId) {
-    const sid = state.activeSubject;
-    const prog = state.progress[sid];
-    const prev = prog.attempts[questionId] || { total: 0, correct: 0, wrong: 0, unsure: false, streak: 0, lastAnsweredAt: 0, nextReviewAt: Date.now() + 86400000 };
-    prev.unsure = !prev.unsure;
-    prog.attempts[questionId] = prev;
-    markDirty(`progress:${sid}`);
-    showToast(prev.unsure ? "△ 헷갈림으로 표시했습니다" : "△ 헷갈림 표시 해제");
-    renderStudyPane();
-  }
-
-  function goNextQuestion() {
-    if (state.quizQueue.length === 0) return;
-    if (state.quizIndex < state.quizQueue.length - 1) state.quizIndex += 1;
-    else { state.quizIndex = 0; showToast("한 바퀴 완료! 처음부터 다시 복습합니다."); }
-    state.quizAnswered = false;
-    state.quizChosen = null;
-    renderStudyPane();
-  }
-
-  // --- PDF.js 뷰어 ---
-  async function destroyActivePdf() {
-    if (state.pdf.doc) {
-      try { await state.pdf.doc.destroy(); } catch (e) { /* ignore */ }
-    }
-    state.pdf.doc = null;
-    state.pdf.rawBytes = null;
-    state.pdf.numPages = 0;
-    state.pdf.page = 1;
-    state.pdf.searchHits = [];
-    const resEl = document.getElementById("pdfSearchResults");
-    if (resEl) { resEl.innerHTML = ""; resEl.classList.add("hidden"); }
-    updatePdfControls();
-  }
-
-  function updatePdfControls() {
-    const hasDoc = !!state.pdf.doc;
-    document.getElementById("pdfFileLabel").textContent = hasDoc ? state.pdf.fileName : "PDF 미연결";
-    document.getElementById("btnPdfPrev").disabled = !hasDoc || state.pdf.page <= 1;
-    document.getElementById("btnPdfNext").disabled = !hasDoc || state.pdf.page >= state.pdf.numPages;
-    const pageIn = document.getElementById("pdfPageInput");
-    pageIn.disabled = !hasDoc;
-    pageIn.value = hasDoc ? state.pdf.page : 1;
-    pageIn.max = hasDoc ? state.pdf.numPages : 1;
-    document.getElementById("pdfTotalPages").textContent = hasDoc ? `/ ${state.pdf.numPages}` : "/ -";
-    document.getElementById("btnPdfZoomOut").disabled = !hasDoc;
-    document.getElementById("btnPdfZoomIn").disabled = !hasDoc;
-    document.getElementById("pdfZoomLabel").textContent = `${Math.round(state.pdf.scale * 100)}%`;
-    document.getElementById("btnPdfSearch").disabled = !hasDoc;
-    document.getElementById("btnPdfUploadDrive").disabled = !(state.pdf.rawBytes && state.accessToken && state.hydrationState === "hydrated");
-    document.getElementById("pdfOffsetInput").value = (state.settings.pdfs[state.activeSubject]?.offset) || 0;
-  }
-
-  async function loadPdfFromBytes(bytes, fileName) {
-    if (!window.pdfjsLib) { showToast("PDF.js 라이브러리가 로드되지 않았습니다."); return; }
-    await destroyActivePdf();
-    state.pdf.subjectId = state.activeSubject;
-    state.pdf.rawBytes = bytes;
-    state.pdf.fileName = fileName || "교재.pdf";
-    const doc = await window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
-    state.pdf.doc = doc;
-    state.pdf.numPages = doc.numPages;
-    state.pdf.page = 1;
-    updatePdfControls();
-    await renderPdfPage();
-  }
-
-  async function loadPdfFromDrive(fileId, fileName) {
-    if (!fileId || !state.accessToken) return;
-    try {
-      showToast("Google Drive에서 현재 과목 PDF 불러오는 중...");
-      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-      const buf = await res.arrayBuffer();
-      await loadPdfFromBytes(new Uint8Array(buf), fileName || "Drive교재.pdf");
-      showToast("PDF 로드 완료");
-    } catch (e) {
-      showToast("Drive PDF 불러오기 실패: " + e.message);
-      renderPdfEmptyState();
-    }
-  }
-
-  async function uploadCurrentPdfToDrive() {
-    if (!state.pdf.rawBytes || !state.accessToken || !state.driveFolderId) {
-      showToast("Google Drive 연결 및 PDF 로드가 필요합니다.");
-      return;
-    }
-    try {
-      showToast("PDF를 Google Drive 앱 폴더에 연결/저장 중...");
-      const sid = state.activeSubject;
-      const targetName = `${sid}_${state.pdf.fileName}`;
-      const existing = await findExactFile(state.driveFolderId, targetName);
-      const boundary = "-------cplaPdfBoundary" + Date.now();
-      const meta = existing ? { name: targetName } : { name: targetName, parents: [state.driveFolderId] };
-      const headerPart = new TextEncoder().encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`);
-      const footerPart = new TextEncoder().encode(`\r\n--${boundary}--`);
-      const blob = new Blob([headerPart, state.pdf.rawBytes, footerPart], { type: `multipart/related; boundary="${boundary}"` });
-      const url = existing
-        ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.id)}?uploadType=multipart&fields=id,name`
-        : "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name";
-      const res = await driveFetch(url, { method: existing ? "PATCH" : "POST", headers: { "Content-Type": `multipart/related; boundary="${boundary}"` }, body: blob });
-      const result = await res.json();
-      state.settings.pdfs[sid] = { fileId: result.id, fileName: state.pdf.fileName, offset: Number(document.getElementById("pdfOffsetInput").value) || 0 };
-      markDirty("settings");
-      updatePdfControls();
-      showToast(`앱 폴더 연결 완료 (${result.name})`);
-    } catch (e) {
-      showToast("PDF 업로드 실패: " + e.message);
-    }
-  }
-
-  function renderPdfEmptyState() {
-    const vp = document.getElementById("pdfViewport");
-    if (!vp) return;
-    vp.innerHTML = `
-      <div class="pdf-empty">
-        <h3>${escHtml(SUBJECT_LABELS[state.activeSubject])} PDF가 연결되지 않았습니다</h3>
-        <p>PC 다운로드 없이 Google Drive의 기존 <strong>.pdf</strong> 또는 <strong>.zip</strong> 내부 PDF를 바로 연결할 수 있습니다.</p>
-        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
-          <button id="btnPdfBrowseDriveEmptyDyn" class="btn btn-primary btn-sm">드라이브에서 PDF 선택</button>
-          <label class="btn btn-sm" style="cursor:pointer;">
-            기기 파일 열기
-            <input id="pdfLocalFileInputEmptyDyn" type="file" accept="application/pdf" class="hidden" />
-          </label>
-        </div>
-      </div>
-    `;
-    const br = document.getElementById("btnPdfBrowseDriveEmptyDyn");
-    if (br) br.addEventListener("click", () => openDriveBrowser("viewer"));
-    const fi = document.getElementById("pdfLocalFileInputEmptyDyn");
-    if (fi) fi.addEventListener("change", handleLocalPdfFileChange);
-  }
-
-  async function renderPdfPage() {
-    if (!state.pdf.doc || state.pdf.rendering) return;
-    state.pdf.rendering = true;
-    try {
-      const page = await state.pdf.doc.getPage(state.pdf.page);
-      const vp = document.getElementById("pdfViewport");
-      const baseViewport = page.getViewport({ scale: 1 });
-      const fitScale = Math.max(0.5, Math.min(2.2, ((vp.clientWidth - 36) / baseViewport.width) * state.pdf.scale));
-      const viewport = page.getViewport({ scale: fitScale });
-      const canvas = document.createElement("canvas");
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-      vp.innerHTML = "";
-      const wrap = document.createElement("div");
-      wrap.className = "pdf-canvas-wrap";
-      wrap.appendChild(canvas);
-      vp.appendChild(wrap);
-    } catch (e) { console.error(e); } finally {
-      state.pdf.rendering = false;
-      updatePdfControls();
-    }
-  }
-
-  function jumpToPrintedPage(printedPage) {
-    const offset = Number(state.settings.pdfs[state.activeSubject]?.offset) || 0;
-    const pdfPage = Math.max(1, printedPage + offset);
-    if (!state.pdf.doc) { showToast(`인쇄 p.${printedPage} (PDF p.${pdfPage}) — 드라이브에서 PDF를 연결하면 바로 이동합니다.`); return; }
-    state.pdf.page = Math.min(state.pdf.numPages, pdfPage);
-    renderPdfPage();
-    if (window.innerWidth < 900) switchMobilePane("panePdf");
-  }
-
-  async function searchActivePdf() {
-    const kw = document.getElementById("pdfSearchInput").value.trim().toLowerCase();
-    const resEl = document.getElementById("pdfSearchResults");
-    if (!kw || !state.pdf.doc) { resEl.classList.add("hidden"); return; }
-    resEl.classList.remove("hidden");
-    resEl.innerHTML = `<div class="muted" style="font-size:12px;padding:6px;">텍스트 레이어 검색 중...</div>`;
-    const hits = [];
-    for (let p = 1; p <= state.pdf.numPages && hits.length < 30; p++) {
-      const page = await state.pdf.doc.getPage(p);
-      const tc = await page.getTextContent();
-      const text = tc.items.map((it) => it.str).join(" ");
-      const idx = text.toLowerCase().indexOf(kw);
-      if (idx !== -1) hits.push({ page: p, snippet: text.slice(Math.max(0, idx - 25), idx + kw.length + 35) });
-    }
-    if (hits.length === 0) {
-      resEl.innerHTML = `<div class="muted" style="font-size:12px;padding:6px;">검색 결과가 없습니다.</div>`;
-      return;
-    }
-    resEl.innerHTML = hits.map((h) => `<div class="pdf-result-row" data-pdf-page="${h.page}"><strong>PDF p.${h.page}</strong>${escHtml(h.snippet)}...</div>`).join("");
-    resEl.querySelectorAll(".pdf-result-row").forEach((row) => {
-      row.addEventListener("click", () => { state.pdf.page = Number(row.dataset.pdfPage); renderPdfPage(); });
-    });
-  }
-
-  async function handleLocalPdfFileChange(e) {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
-    await loadPdfFromBytes(new Uint8Array(await file.arrayBuffer()), file.name);
-    showToast(`${file.name} 로드 완료`);
-    e.target.value = "";
-  }
-
-  // --- 렌더링 ---
-  function renderSubjectTabs() {
-    const box = document.getElementById("subjectTabs");
-    box.innerHTML = SUBJECT_IDS.map((sid) => {
-      const prog = state.progress[sid].attempts || {};
-      const totals = Object.values(prog).reduce((a, r) => ({ t: a.t + (r.total || 0), c: a.c + (r.correct || 0) }), { t: 0, c: 0 });
-      const acc = totals.t > 0 ? `${Math.round((totals.c / totals.t) * 100)}%` : "-";
-      return `<button class="subject-tab ${state.activeSubject === sid ? "active" : ""}" data-subject="${sid}">
-        <span>${escHtml(SUBJECT_LABELS[sid])}</span>
-        <span class="tab-stat">${acc}</span>
-      </button>`;
-    }).join("");
-    box.querySelectorAll(".subject-tab").forEach((btn) => btn.addEventListener("click", () => switchSubject(btn.dataset.subject)));
-  }
-
-  function renderTocPane() {
-    const toc = getSubjectToc(state.activeSubject);
-    const qs = state.questions[state.activeSubject] || [];
-    const attempts = state.progress[state.activeSubject].attempts || {};
-    document.getElementById("tocPaneTitle").textContent = `${toc.shortLabel} 목차`;
-    const countByTheme = {}, accByTheme = {};
-    qs.forEach((q) => {
-      countByTheme[q.themeId] = (countByTheme[q.themeId] || 0) + 1;
-      const r = attempts[q.id];
-      if (r && r.total > 0) {
-        if (!accByTheme[q.themeId]) accByTheme[q.themeId] = { t: 0, c: 0 };
-        accByTheme[q.themeId].t += r.total; accByTheme[q.themeId].c += r.correct;
-      }
-    });
-    let html = `<div class="toc-book"><strong>${escHtml(toc.bookTitle)}</strong><br/>클릭하면 PDF 이동 및 해당 단원 문제 필터링</div>`;
-    html += `<div class="toc-item ${!state.selectedThemeFilter ? "active" : ""}" id="tocFilterAll" style="margin-bottom:8px;">
-      <span class="toc-item-label">전체 보기 (모든 단원)</span><span class="toc-item-meta">${qs.length}문항</span></div>`;
-    toc.chapters.forEach((ch) => {
-      const chQs = qs.filter((q) => q.chapterId === ch.id);
-      const chTotals = chQs.reduce((a, q) => { const r = attempts[q.id]; if (r) { a.t += r.total || 0; a.c += r.correct || 0; } return a; }, { t: 0, c: 0 });
-      const chAcc = chTotals.t > 0 ? `${Math.round((chTotals.c / chTotals.t) * 100)}%` : `${chQs.length}문항`;
-      const isCol = !!state.collapsedChapters[ch.id];
-      html += `<div class="toc-chapter"><div class="toc-chapter-head" data-ch-toggle="${ch.id}"><span>${isCol ? "▸" : "▾"} ${escHtml(ch.title)}</span><span class="acc">${chAcc}</span></div>`;
-      if (!isCol) {
-        html += `<div class="toc-themes">`;
-        ch.themes.forEach((th) => {
-          const active = state.selectedThemeFilter && state.selectedThemeFilter.themeId === th.id;
-          const cnt = countByTheme[th.id] || 0;
-          const st = accByTheme[th.id];
-          const meta = st ? `${Math.round((st.c / st.t) * 100)}% · p.${th.page}` : `${cnt ? cnt + "문제 · " : ""}p.${th.page}`;
-          html += `<div class="toc-item ${active ? "active" : ""}" data-ch="${ch.id}" data-th="${th.id}" data-page="${th.page}"><span class="toc-item-label">${escHtml(th.code)} ${escHtml(th.title)}</span><span class="toc-item-meta">${meta}</span></div>`;
-          if (Array.isArray(th.children)) {
-            th.children.forEach((sub) => {
-              const sAct = state.selectedThemeFilter && state.selectedThemeFilter.themeId === sub.id;
-              const sCnt = countByTheme[sub.id] || 0;
-              const sSt = accByTheme[sub.id];
-              const sMeta = sSt ? `${Math.round((sSt.c / sSt.t) * 100)}% · p.${sub.page}` : `${sCnt ? sCnt + " · " : ""}p.${sub.page}`;
-              html += `<div class="toc-item child ${sAct ? "active" : ""}" data-ch="${ch.id}" data-th="${sub.id}" data-page="${sub.page}"><span class="toc-item-label">${escHtml(sub.code)} ${escHtml(sub.title)}</span><span class="toc-item-meta">${sMeta}</span></div>`;
-            });
-          }
-        });
-        html += `</div>`;
-      }
-      html += `</div>`;
-    });
-    const container = document.getElementById("tocContainer");
-    container.innerHTML = html;
-    const allBtn = document.getElementById("tocFilterAll");
-    if (allBtn) allBtn.addEventListener("click", () => { state.selectedThemeFilter = null; rebuildQuizQueue(true); renderTocPane(); renderStudyPane(); if (window.innerWidth < 900) switchMobilePane("paneStudy"); });
-    container.querySelectorAll("[data-ch-toggle]").forEach((el) => el.addEventListener("click", () => { state.collapsedChapters[el.dataset.chToggle] = !state.collapsedChapters[el.dataset.chToggle]; renderTocPane(); }));
-    container.querySelectorAll(".toc-item[data-th]").forEach((el) => el.addEventListener("click", () => {
-      const page = Number(el.dataset.page);
-      state.selectedThemeFilter = { chapterId: el.dataset.ch, themeId: el.dataset.th, page };
-      if (state.activeMode === "dashboard" || state.activeMode === "converter") state.activeMode = "daily";
-      rebuildQuizQueue(true); renderTocPane(); renderStudyPane(); jumpToPrintedPage(page);
-    }));
-  }
-
-  function renderStudyPane() {
-    document.querySelectorAll(".mode-tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === state.activeMode));
-    const el = document.getElementById("studyContainer");
-    if (state.activeMode === "dashboard") { el.innerHTML = renderDashboardHtml(); bindDashboardEvents(el); }
-    else if (state.activeMode === "wrong") { el.innerHTML = renderWrongNotesHtml(); bindWrongEvents(el); }
-    else if (state.activeMode === "converter") { el.innerHTML = renderConverterHtml(); bindConverterEvents(el); }
-    else { el.innerHTML = renderQuizHtml(state.activeMode === "rapid"); bindQuizEvents(el); }
-  }
-
-  function renderQuizHtml(isRapid) {
-    const sid = state.activeSubject;
-    const todayRec = state.progress[sid].dailyHistory[todayStr()] || { solved: 0, correct: 0 };
-    const target = Number(state.settings.dailyTarget) || 20;
-    const pct = Math.min(100, Math.round((todayRec.solved / target) * 100));
-    let headerBanner = `<div class="card" style="padding:12px 14px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
-        <span><strong>${escHtml(SUBJECT_LABELS[sid])}</strong> 오늘 학습 ${todayRec.solved} / ${target}문제 (${pct}%)</span>
-        <span class="muted">단축키: O/1 · X/2 · H(헷갈림) · Enter(다음)</span>
-      </div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div></div>`;
-    if (state.selectedThemeFilter) {
-      headerBanner += `<div style="margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="chip primary">단원 필터: ${escHtml(getThemeLabel(sid, state.selectedThemeFilter.themeId))} (p.${state.selectedThemeFilter.page})</span>
-        <button id="btnClearThemeFilter" class="btn btn-xs">필터 해제</button></div>`;
-    }
-    if (state.quizQueue.length === 0) {
-      return headerBanner + `<div class="card" style="text-align:center;padding:30px 18px;">
-        <h3 style="margin:0 0 8px;font-size:15px;">현재 조건에 맞는 문제가 없습니다</h3>
-        <p class="muted" style="font-size:13px;margin:0 0 14px;">단원 필터를 해제하거나 <strong>드라이브 변환기</strong>로 PDF 문제를 추출하세요.</p>
-        <button id="btnEmptyAddQ" class="btn btn-primary btn-sm">+ 문제 등록하기</button></div>`;
-    }
-    const q = state.quizQueue[state.quizIndex];
-    const rec = state.progress[sid].attempts[q.id] || {};
-    const themeLabel = getThemeLabel(sid, q.themeId);
-    const isCorrect = state.quizAnswered && state.quizChosen === q.answer;
-    const oCls = state.quizAnswered ? (q.answer === "O" ? "chosen-correct" : state.quizChosen === "O" ? "chosen-wrong" : "") : "";
-    const xCls = state.quizAnswered ? (q.answer === "X" ? "chosen-correct" : state.quizChosen === "X" ? "chosen-wrong" : "") : "";
-    return headerBanner + `<div class="card quiz-card ${isRapid ? "rapid" : ""}">
-      <div class="quiz-meta"><div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
-        <span class="chip primary">${isRapid ? "빠른 회전" : "오늘의 20문제"} ${state.quizIndex + 1} / ${state.quizQueue.length}</span>
-        <span class="chip">${escHtml(themeLabel)}</span>
-        ${q.instructor ? `<span class="chip warn">★ 강사풀이</span>` : ""}
-        ${rec.wrong ? `<span class="chip bad">오답 ${rec.wrong}회</span>` : ""}
-        ${rec.unsure ? `<span class="chip warn">△ 헷갈림</span>` : ""}
-      </div><button id="btnJumpPdfPage" class="btn btn-xs">p.${q.page || "-"} PDF 보기</button></div>
-      <div class="quiz-statement">${escHtml(q.statement)}</div>
-      <div class="ox-controls">
-        <button id="btnAnswerO" class="ox-btn o ${oCls}" ${state.quizAnswered ? "disabled" : ""}>O <span class="key-hint">1</span></button>
-        <button id="btnAnswerX" class="ox-btn x ${xCls}" ${state.quizAnswered ? "disabled" : ""}>X <span class="key-hint">2</span></button>
-      </div>
-      <div class="secondary-actions">
-        <button id="btnToggleUnsure" class="btn btn-sm">${rec.unsure ? "△ 헷갈림 해제" : "△ 헷갈림 (H)"}</button>
-        <div style="display:flex;gap:6px;"><button id="btnPrevQ" class="btn btn-sm">이전</button><button id="btnNextQ" class="btn btn-primary btn-sm">다음 (Enter)</button></div>
-      </div>
-      ${state.quizAnswered ? `<div class="feedback-box ${isCorrect ? "ok" : "bad"}">
-        <div class="feedback-title">${isCorrect ? "✓ 정답입니다!" : `✕ 오답입니다 (정답: ${q.answer})`}</div>
-        <div>${escHtml(q.explanation || "등록된 해설이 없습니다.")}</div></div>` : ""}</div>`;
-  }
-
-  function bindQuizEvents(root) {
-    const clr = root.querySelector("#btnClearThemeFilter");
-    if (clr) clr.addEventListener("click", () => { state.selectedThemeFilter = null; rebuildQuizQueue(true); renderTocPane(); renderStudyPane(); });
-    const emptyAdd = root.querySelector("#btnEmptyAddQ");
-    if (emptyAdd) emptyAdd.addEventListener("click", openImportModal);
-    const q = state.quizQueue[state.quizIndex];
-    if (!q) return;
-    const btnO = root.querySelector("#btnAnswerO"); if (btnO) btnO.addEventListener("click", () => recordAnswer(q, "O"));
-    const btnX = root.querySelector("#btnAnswerX"); if (btnX) btnX.addEventListener("click", () => recordAnswer(q, "X"));
-    const btnH = root.querySelector("#btnToggleUnsure"); if (btnH) btnH.addEventListener("click", () => toggleUnsure(q.id));
-    const btnNext = root.querySelector("#btnNextQ"); if (btnNext) btnNext.addEventListener("click", goNextQuestion);
-    const btnPrev = root.querySelector("#btnPrevQ"); if (btnPrev) btnPrev.addEventListener("click", () => {
-      if (state.quizQueue.length === 0) return;
-      state.quizIndex = (state.quizIndex - 1 + state.quizQueue.length) % state.quizQueue.length;
-      state.quizAnswered = false; state.quizChosen = null; renderStudyPane();
-    });
-    const btnPdf = root.querySelector("#btnJumpPdfPage"); if (btnPdf && q.page) btnPdf.addEventListener("click", () => jumpToPrintedPage(Number(q.page)));
-  }
-
-  function renderWrongNotesHtml() {
-    const sid = state.activeSubject;
-    const items = buildWrongQueue(sid, state.wrongFilter);
-    const filters = [{ id: "wrong1", label: "오답 1회+" }, { id: "wrong2", label: "오답 2회+" }, { id: "unsure", label: "△ 헷갈림" }, { id: "srs", label: "SRS 복습 도래" }];
-    let html = `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-      <strong>자주 틀린 문제 모아 풀기 (${items.length}문항)</strong>
-      <button id="btnStartWrongQuiz" class="btn btn-primary btn-xs" ${items.length === 0 ? "disabled" : ""}>이 목록으로 퀴즈 풀기</button></div>
-      <div class="filter-row">${filters.map((f) => `<button class="filter-pill ${state.wrongFilter === f.id ? "active" : ""}" data-wf="${f.id}">${f.label}</button>`).join("")}</div></div>`;
-    if (items.length === 0) return html + `<div class="card muted" style="text-align:center;padding:24px;">선택한 조건에 해당하는 복습 대상 문항이 없습니다.</div>`;
-    const attempts = state.progress[sid].attempts || {};
-    items.forEach((q) => {
-      const r = attempts[q.id] || {};
-      html += `<div class="wrong-item"><div style="display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:11.5px;">
-        <div style="display:flex;gap:5px;flex-wrap:wrap;"><span class="chip">${escHtml(getThemeLabel(sid, q.themeId))}</span>
-        <span class="chip bad">오답 ${r.wrong || 0}</span><span class="chip ok">정답 ${r.correct || 0}</span>${r.unsure ? `<span class="chip warn">△ 헷갈림</span>` : ""}</div>
-        <button class="btn btn-xs" data-jump-page="${q.page || ""}">p.${q.page || "-"}</button></div>
-        <div class="wrong-item-text">${escHtml(q.statement)}</div>
-        <div class="muted" style="font-size:12px;">정답: <strong>${q.answer}</strong> · ${escHtml(q.explanation || "")}</div></div>`;
-    });
-    return html;
-  }
-
-  function bindWrongEvents(root) {
-    root.querySelectorAll("[data-wf]").forEach((btn) => btn.addEventListener("click", () => { state.wrongFilter = btn.dataset.wf; renderStudyPane(); }));
-    const startBtn = root.querySelector("#btnStartWrongQuiz");
-    if (startBtn) startBtn.addEventListener("click", () => { state.selectedThemeFilter = null; state.quizQueue = buildWrongQueue(state.activeSubject, state.wrongFilter); state.quizIndex = 0; state.quizAnswered = false; state.quizChosen = null; state.activeMode = "rapid"; renderStudyPane(); });
-    root.querySelectorAll("[data-jump-page]").forEach((btn) => btn.addEventListener("click", () => { const p = Number(btn.dataset.jumpPage); if (p) jumpToPrintedPage(p); }));
-  }
-
-  function renderDashboardHtml() {
-    let totalSolved = 0, totalCorrect = 0, todaySolvedAll = 0;
-    const t = todayStr();
-    const subjCards = SUBJECT_IDS.map((sid) => {
-      const qs = state.questions[sid] || [];
-      const prog = state.progress[sid];
-      const agg = Object.values(prog.attempts || {}).reduce((a, r) => ({ t: a.t + (r.total || 0), c: a.c + (r.correct || 0) }), { t: 0, c: 0 });
-      totalSolved += agg.t; totalCorrect += agg.c;
-      const td = (prog.dailyHistory[t] && prog.dailyHistory[t].solved) || 0;
-      todaySolvedAll += td;
-      const acc = agg.t > 0 ? Math.round((agg.c / agg.t) * 100) : 0;
-      return `<div class="dash-subject-card ${state.activeSubject === sid ? "active" : ""}" data-dash-subj="${sid}">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-          <strong style="font-size:13px;">${escHtml(SUBJECT_LABELS[sid])}</strong>
-          <span class="chip ${acc >= 70 ? "ok" : agg.t > 0 ? "warn" : ""}">${agg.t > 0 ? acc + "%" : "미응시"}</span>
-        </div><div class="progress-track" style="margin-bottom:6px;"><div class="progress-fill" style="width:${acc}%"></div></div>
-        <div class="muted" style="font-size:11.5px;">문제 ${qs.length} · 누적 ${agg.t}풀이 · 오늘 ${td}풀이</div></div>`;
-    }).join("");
-    const overallAcc = totalSolved > 0 ? Math.round((totalCorrect / totalSolved) * 100) : 0;
-    const sid = state.activeSubject;
-    const toc = getSubjectToc(sid);
-    const qs = state.questions[sid] || [];
-    const attempts = state.progress[sid].attempts || {};
-    const chapterRows = toc.chapters.map((ch) => {
-      const chQs = qs.filter((q) => q.chapterId === ch.id);
-      const agg = chQs.reduce((a, q) => { const r = attempts[q.id]; if (r) { a.t += r.total || 0; a.c += r.correct || 0; } return a; }, { t: 0, c: 0 });
-      const acc = agg.t > 0 ? Math.round((agg.c / agg.t) * 100) : 0;
-      return `<div class="theme-stat-row"><div><strong>${escHtml(ch.title)}</strong><div class="muted" style="font-size:11px;">문항 ${chQs.length} · 풀이 ${agg.t}</div></div>
-        <div class="progress-track"><div class="progress-fill" style="width:${acc}%"></div></div>
-        <div style="font-weight:700;min-width:44px;text-align:right;">${agg.t > 0 ? acc + "%" : "-"}</div></div>`;
-    }).join("");
-    return `<div class="kpi-grid">
-      <div class="kpi-box"><div class="kpi-label">통합 정답률</div><div class="kpi-val">${totalSolved > 0 ? overallAcc + "%" : "-"}</div><div class="kpi-sub">4과목 누적</div></div>
-      <div class="kpi-box"><div class="kpi-label">오늘 4과목 합계</div><div class="kpi-val">${todaySolvedAll}</div><div class="kpi-sub">목표 ${(Number(state.settings.dailyTarget) || 20) * 4}문제</div></div>
-      <div class="kpi-box"><div class="kpi-label">누적 풀이 수</div><div class="kpi-val">${totalSolved}</div><div class="kpi-sub">정답 ${totalCorrect}회</div></div>
-      <div class="kpi-box"><div class="kpi-label">동기화 상태</div><div class="kpi-val" style="font-size:15px;">${state.hydrationState === "hydrated" ? "Drive 연결" : "미리보기"}</div><div class="kpi-sub">저장소 0 사용</div></div>
-    </div><div class="dash-subject-grid">${subjCards}</div>
-    <div class="card"><h3 style="margin:0 0 8px;font-size:14px;">${escHtml(SUBJECT_LABELS[sid])} 챕터별 정답률</h3>${chapterRows}</div>`;
-  }
-
-  function bindDashboardEvents(root) {
-    root.querySelectorAll("[data-dash-subj]").forEach((card) => card.addEventListener("click", () => switchSubject(card.dataset.dashSubj)));
-  }
-
-  function renderAll() { renderSubjectTabs(); renderTocPane(); renderStudyPane(); updatePdfControls(); updateSyncUI(); }
-
-  async function switchSubject(sid) {
-    if (!SUBJECT_IDS.includes(sid) || sid === state.activeSubject) return;
-    state.activeSubject = sid;
-    state.settings.lastActiveSubject = sid;
-    state.selectedThemeFilter = null;
-    markDirty("settings");
-    await destroyActivePdf();
-    renderPdfEmptyState();
-    rebuildQuizQueue(true);
-    renderAll();
-    const pdfInfo = state.settings.pdfs[sid];
-    if (state.accessToken && pdfInfo && pdfInfo.fileId) loadPdfFromDrive(pdfInfo.fileId, pdfInfo.fileName);
-  }
-
-  function switchMobilePane(paneId) {
-    state.mobilePane = paneId;
-    ["paneToc", "paneStudy", "panePdf"].forEach((id) => { const el = document.getElementById(id); if (el) el.classList.toggle("mobile-active", id === paneId); });
-    document.querySelectorAll(".mobile-nav-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mobilePane === paneId));
-    if (paneId === "panePdf" && state.pdf.doc) setTimeout(() => renderPdfPage(), 40);
-  }
-
-  function openModal(id) { const el = document.getElementById(id); if (el) el.classList.remove("hidden"); }
-  function closeModal(id) { const el = document.getElementById(id); if (el) el.classList.add("hidden"); }
-
-  function openSettingsModal() {
-    document.getElementById("inputClientId").value = state.clientId || "";
-    document.getElementById("inputDailyTarget").value = state.settings.dailyTarget || 20;
-    const pdfMeta = state.settings.pdfs[state.activeSubject] || {};
-    document.getElementById("inputSubjectPdfId").value = pdfMeta.fileId || "";
-    document.getElementById("inputSubjectPdfName").value = pdfMeta.fileName || "";
-    document.getElementById("inputScopeSelect").value = state.scopes;
-    openModal("modalSettings");
-  }
-
-  function openImportModal() {
-    const toc = getSubjectToc(state.activeSubject);
-    const themes = flattenThemes(toc);
-    const sel = document.getElementById("importThemeSelect");
-    sel.innerHTML = themes.map((t) => `<option value="${t.id}" data-ch="${t.chapterId}" data-page="${t.page}">${escHtml(t.code)} ${escHtml(t.title)} (p.${t.page})</option>`).join("");
-    if (themes.length > 0) document.getElementById("importDefaultPage").value = themes[0].page;
-    sel.onchange = () => { const opt = sel.options[sel.selectedIndex]; if (opt) document.getElementById("importDefaultPage").value = opt.dataset.page || 1; };
-    openModal("modalImport");
-  }
-
-  function openAddTocModal() {
-    const toc = getSubjectToc(state.activeSubject);
-    document.getElementById("tocAddChapterSelect").innerHTML = toc.chapters.map((c) => `<option value="${c.id}">${escHtml(c.title)}</option>`).join("");
-    document.getElementById("tocAddCode").value = ""; document.getElementById("tocAddTitle").value = ""; document.getElementById("tocAddPage").value = "1";
-    openModal("modalAddToc");
-  }
-
-  function parseImportedQuestions(raw, defaultChId, defaultThemeId, defaultPage) {
-    const trimmed = raw.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith("[")) {
-      return JSON.parse(trimmed)
-        .filter((x) => x && x.statement && (x.answer === "O" || x.answer === "X"))
-        .map((x, i) => ({
-          id: x.id || `${state.activeSubject}-imp-${Date.now()}-${i}`,
-          chapterId: x.chapterId || defaultChId,
-          themeId: x.themeId || defaultThemeId,
-          page: Number(x.page) || defaultPage,
-          statement: String(x.statement).trim(),
-          answer: String(x.answer).toUpperCase(),
-          explanation: String(x.explanation || "").trim(),
-          tags: Array.isArray(x.tags) ? x.tags : ["가져오기"]
-        }));
-    }
-    const out = [];
-    trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).forEach((line, i) => {
-      let statement = line, answer = "O", explanation = "", page = defaultPage;
-      const m = line.match(/^(.*?)[\[\(]\s*([OXox])\s*[\]\)](?:\s*\|\s*(.*))?$/);
-      if (m) { statement = m[1].trim(); answer = m[2].toUpperCase(); explanation = (m[3] || "").trim(); }
-      else {
-        const parts = line.includes("\t") ? line.split("\t") : line.split(",");
-        if (parts.length >= 2 && /^[OXox]$/.test(parts[1].trim())) {
-          statement = parts[0].trim(); answer = parts[1].trim().toUpperCase(); explanation = (parts[2] || "").trim();
-          if (parts[3] && !isNaN(Number(parts[3]))) page = Number(parts[3]);
-        } else return;
-      }
-      if (statement) out.push({ id: `${state.activeSubject}-imp-${Date.now()}-${i}`, chapterId: defaultChId, themeId: defaultThemeId, page, statement, answer, explanation, tags: ["직접등록"] });
-    });
-    return out;
-  }
-
-  function downloadFile(filename, content, mimeType) {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  async function listDriveBackups() {
-    const box = document.getElementById("backupListBox");
-    const status = document.getElementById("backupStatusText");
-    if (!state.accessToken || !state.backupFolderId) { status.textContent = "Google Drive에 먼저 연결하세요."; return; }
-    try {
-      status.textContent = "백업 목록 조회 중...";
-      const q = `'${state.backupFolderId}' in parents and trashed = false`;
-      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime)&pageSize=20`);
-      const files = (await res.json()).files || [];
-      status.textContent = `총 ${files.length}개 백업 발견`;
-      if (files.length === 0) { box.innerHTML = `<div class="muted" style="font-size:12px;">아직 일일 백업이 없습니다.</div>`; return; }
-      box.innerHTML = files.map((f) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid #e2e8f0;font-size:12px;"><span>${escHtml(f.name)}</span><button class="btn btn-xs" data-restore-id="${f.id}" data-restore-name="${escHtml(f.name)}">복구</button></div>`).join("");
-      box.querySelectorAll("[data-restore-id]").forEach((btn) => btn.addEventListener("click", async () => {
-        const bkData = await downloadJsonFile(btn.dataset.restoreId);
-        const match = btn.dataset.restoreName.match(/progress_(labor1|civil|social|mgmt)_/);
-        const sid = match ? match[1] : state.activeSubject;
-        state.progress[sid] = { attempts: bkData.attempts || {}, dailyHistory: bkData.dailyHistory || {}, lastBackupDate: bkData.lastBackupDate || "" };
-        markDirty(`progress:${sid}`); renderAll(); showToast(`${btn.dataset.restoreName} 복구 완료`);
-      }));
-    } catch (e) { status.textContent = "조회 오류: " + e.message; }
-  }
-
-  function bindGlobalEvents() {
-    document.getElementById("btnDriveConnect").addEventListener("click", () => requestDriveAuth(false));
-    document.getElementById("btnManualSave").addEventListener("click", () => flushDirtyFiles());
-    document.getElementById("btnOpenSettings").addEventListener("click", openSettingsModal);
-    document.getElementById("btnOpenSettingsMobile").addEventListener("click", openSettingsModal);
-    document.getElementById("btnOpenGuide").addEventListener("click", () => openModal("modalGuide"));
-    document.getElementById("btnOpenImport").addEventListener("click", openImportModal);
-    document.getElementById("btnAddTocUnit").addEventListener("click", openAddTocModal);
-    document.getElementById("btnToggleToc").addEventListener("click", () => {
-      state.tocCollapsed = !state.tocCollapsed;
-      document.getElementById("workspace").classList.toggle("toc-collapsed", state.tocCollapsed);
-      document.getElementById("btnToggleToc").textContent = state.tocCollapsed ? "목차 펼치기" : "목차 접기";
-    });
-    document.getElementById("btnExportJson").addEventListener("click", () => {
-      const sid = state.activeSubject;
-      downloadFile(`questions_${sid}.json`, JSON.stringify(state.questions[sid], null, 2), "application/json");
-    });
-    document.getElementById("btnExportCsv").addEventListener("click", () => {
-      const sid = state.activeSubject;
-      const rows = [["statement", "answer", "explanation", "page"]];
-      state.questions[sid].forEach((q) => rows.push([q.statement, q.answer, q.explanation || "", q.page || ""].map((v) => `"${String(v).replace(/"/g, '""')}"`)));
-      downloadFile(`questions_${sid}.csv`, rows.map((r) => r.join(",")).join("\n"), "text/csv;charset=utf-8");
-    });
-    const modeTabsBar = document.getElementById("modeTabs");
-    if (modeTabsBar) {
-      modeTabsBar.addEventListener("click", (e) => {
-        const btn = e.target && e.target.closest ? e.target.closest(".mode-tab") : null;
-        if (!btn || !btn.dataset || !btn.dataset.mode) return;
-        state.activeMode = btn.dataset.mode;
-        if (state.activeMode !== "converter" && state.activeMode !== "dashboard") rebuildQuizQueue(true);
-        renderStudyPane();
-      });
-    } else {
-      document.querySelectorAll(".mode-tab").forEach((btn) => btn.addEventListener("click", () => {
-        state.activeMode = btn.dataset.mode;
-        if (state.activeMode !== "converter" && state.activeMode !== "dashboard") rebuildQuizQueue(true);
-        renderStudyPane();
-      }));
-    }
-    document.querySelectorAll(".mobile-nav-btn").forEach((btn) => btn.addEventListener("click", () => switchMobilePane(btn.dataset.mobilePane)));
-    document.querySelectorAll("[data-close]").forEach((btn) => btn.addEventListener("click", () => closeModal(btn.dataset.close)));
-
-    document.getElementById("btnSaveSettingsModal").addEventListener("click", () => {
-      state.clientId = document.getElementById("inputClientId").value.trim();
-      state.scopes = document.getElementById("inputScopeSelect").value;
-      state.settings.dailyTarget = Math.max(5, Math.min(100, Number(document.getElementById("inputDailyTarget").value) || 20));
-      const newPdfId = document.getElementById("inputSubjectPdfId").value.trim();
-      const newPdfName = document.getElementById("inputSubjectPdfName").value.trim();
-      state.settings.pdfs[state.activeSubject] = { fileId: newPdfId, fileName: newPdfName || (newPdfId ? "Drive PDF" : ""), offset: Number(document.getElementById("pdfOffsetInput").value) || 0 };
-      markDirty("settings"); closeModal("modalSettings"); rebuildQuizQueue(true); renderAll();
-      if (state.clientId && !state.accessToken) requestDriveAuth(false);
-      else if (state.accessToken && newPdfId) loadPdfFromDrive(newPdfId, newPdfName || "Drive PDF");
-    });
-
-    document.getElementById("btnListBackups").addEventListener("click", listDriveBackups);
-    document.getElementById("btnConflictPullRemote").addEventListener("click", resolveConflictPull);
-    document.getElementById("btnConflictOverwrite").addEventListener("click", resolveConflictOverwrite);
-
-    // v2 Drive File Browser
-    document.getElementById("btnPdfBrowseDrive").addEventListener("click", () => openDriveBrowser("viewer"));
-    document.getElementById("btnPdfBrowseDriveEmpty").addEventListener("click", () => openDriveBrowser("viewer"));
-    document.getElementById("btnRefreshDriveFiles").addEventListener("click", fetchDrivePdfZipList);
-    document.getElementById("driveSearchInput").addEventListener("input", renderDriveBrowserList);
-    document.getElementById("btnCloseZipPanel").addEventListener("click", () => document.getElementById("zipEntryPanel").classList.add("hidden"));
-    const cancelDlBtn = document.getElementById("btnCancelDriveDownload");
-    if (cancelDlBtn) cancelDlBtn.addEventListener("click", cancelActiveDriveDownload);
-
-    document.getElementById("btnParseAndImport").addEventListener("click", () => {
-      try {
-        const sel = document.getElementById("importThemeSelect");
-        const opt = sel.options[sel.selectedIndex];
-        const parsed = parseImportedQuestions(document.getElementById("importRawText").value, opt ? opt.dataset.ch : "", sel.value, Number(document.getElementById("importDefaultPage").value) || 1);
-        if (parsed.length === 0) { showToast("등록할 수 있는 문항을 찾지 못했습니다."); return; }
-        state.questions[state.activeSubject].push(...parsed);
-        markDirty(`questions:${state.activeSubject}`);
-        document.getElementById("importRawText").value = "";
-        closeModal("modalImport"); rebuildQuizQueue(true); renderAll();
-        showToast(`${parsed.length}개 문항이 추가되었습니다.`);
-      } catch (e) { showToast("파싱 오류: " + e.message); }
-    });
-    document.getElementById("importFileInput").addEventListener("change", async (e) => {
-      const f = e.target.files && e.target.files[0]; if (!f) return;
-      document.getElementById("importRawText").value = await f.text(); e.target.value = "";
-    });
-    document.getElementById("btnConfirmAddToc").addEventListener("click", () => {
-      const chId = document.getElementById("tocAddChapterSelect").value;
-      const code = document.getElementById("tocAddCode").value.trim() || "Theme";
-      const title = document.getElementById("tocAddTitle").value.trim();
-      const page = Number(document.getElementById("tocAddPage").value) || 1;
-      if (!title) { showToast("단원명을 입력하세요."); return; }
-      state.settings.customTocAdditions[state.activeSubject].push({ id: `${state.activeSubject}-custom-${Date.now()}`, chapterId: chId, code, title, page });
-      markDirty("settings"); closeModal("modalAddToc"); renderTocPane(); showToast("단원이 추가되었습니다.");
-    });
-
-    // PDF Toolbar
-    document.getElementById("btnPdfPrev").addEventListener("click", () => { if (state.pdf.page > 1) { state.pdf.page--; renderPdfPage(); } });
-    document.getElementById("btnPdfNext").addEventListener("click", () => { if (state.pdf.page < state.pdf.numPages) { state.pdf.page++; renderPdfPage(); } });
-    document.getElementById("pdfPageInput").addEventListener("change", (e) => { state.pdf.page = Math.max(1, Math.min(state.pdf.numPages || 1, Number(e.target.value) || 1)); renderPdfPage(); });
-    document.getElementById("pdfOffsetInput").addEventListener("change", (e) => {
-      if (!state.settings.pdfs[state.activeSubject]) state.settings.pdfs[state.activeSubject] = { fileId: "", fileName: "", offset: 0 };
-      state.settings.pdfs[state.activeSubject].offset = Number(e.target.value) || 0;
-      markDirty("settings");
-    });
-    document.getElementById("btnPdfZoomIn").addEventListener("click", () => { state.pdf.scale = Math.min(2.0, +(state.pdf.scale + 0.15).toFixed(2)); renderPdfPage(); });
-    document.getElementById("btnPdfZoomOut").addEventListener("click", () => { state.pdf.scale = Math.max(0.6, +(state.pdf.scale - 0.15).toFixed(2)); renderPdfPage(); });
-    document.getElementById("pdfLocalFileInput").addEventListener("change", handleLocalPdfFileChange);
-    document.getElementById("pdfLocalFileInputEmpty").addEventListener("change", handleLocalPdfFileChange);
-    document.getElementById("btnPdfUploadDrive").addEventListener("click", uploadCurrentPdfToDrive);
-    document.getElementById("btnPdfSearch").addEventListener("click", searchActivePdf);
-    document.getElementById("pdfSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") searchActivePdf(); });
-
-    window.addEventListener("keydown", (e) => {
-      const tag = (e.target && e.target.tagName) || "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (state.activeMode === "dashboard" || state.activeMode === "wrong" || state.activeMode === "converter") return;
-      const q = state.quizQueue[state.quizIndex]; if (!q) return;
-      const k = e.key.toLowerCase();
-      if (k === "o" || k === "1") recordAnswer(q, "O");
-      else if (k === "x" || k === "2") recordAnswer(q, "X");
-      else if (k === "h") toggleUnsure(q.id);
-      else if (e.key === "Enter" && state.quizAnswered) goNextQuestion();
-    });
-  }
-
-  function boot() {
-    bindGlobalEvents();
-    rebuildQuizQueue(true);
-    renderAll();
-    if (!window.TOC_DATA || !window.SEED_QUESTIONS) {
-      setBanner(
-        "warn",
-        "<strong>알림:</strong> <code>data/toc-labor1.js</code>를 불러오지 못했습니다. GitHub 저장소에 <code>data/</code> 폴더 구조를 그대로 업로드했는지 확인하세요. (<strong>드라이브 변환기</strong>와 <strong>Drive 연결</strong>은 정상 동작합니다.)",
-        [
-          { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
-          { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
-        ]
-      );
-    } else {
-      setBanner(
-        "info",
-        "<strong>v2.2 준비 완료:</strong> <code>config.js</code>에 OAuth 클라이언트 ID가 기본 내장되었습니다. 상단 <strong>Drive 연결</strong>을 누르면 기존 Drive 기록과 <code>.pdf</code>/<code>.zip</code> 파일에 바로 접근할 수 있습니다.",
-        [
-          { label: "Drive 연결", primary: true, onClick: () => requestDriveAuth(false) },
-          { label: "드라이브 변환기 열기", onClick: () => { state.activeMode = "converter"; renderStudyPane(); } }
-        ]
-      );
-    }
-  }
-
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
-  else boot();
-})();
+{
+const $=s=>document.querySelector(s),KEY='cpla1:'+UC.id,esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),clone=o=>JSON.parse(JSON.stringify(o)),shuf=a=>a.map(x=>[Math.random(),x]).sort((a,b)=>a[0]-b[0]).map(x=>x[1]),mob=()=>innerWidth<=760;
+const toast=m=>{const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>t.hidden=true,2400)};
+/* ---- 소리: 파일 없이 만들어 냄 ---- */
+let AC=null;const tone=(f,at,d,v=.09,type='sine',to)=>{const o=AC.createOscillator(),g=AC.createGain(),t=AC.currentTime+at;o.type=type;o.frequency.setValueAtTime(f,t);if(to)o.frequency.exponentialRampToValueAtTime(to,t+d);g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(v,t+.012);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g).connect(AC.destination);o.start(t);o.stop(t+d+.02)};
+const PENTA=[523,587,659,784,880,1047,1175,1319,1568];
+function snd(k,n=1){if(!P.snd)return;try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();if(AC.state=='suspended')AC.resume();
+ if(k=='tap')tone(660,0,.05,.045,'triangle');if(k=='pop')tone(420,0,.09,.09,'sine',880);if(k=='hide')tone(700,0,.08,.05,'sine',380);
+ if(k=='ok'){const f=PENTA[Math.min(n-1,8)];tone(f,0,.12,.1);tone(f*1.5,.08,.22,.1)}if(k=='combo')[0,1,2,3].forEach(i=>tone(784*[1,1.25,1.5,2][i],i*.06,.18,.09,'triangle'));
+ if(k=='ng')tone(233,0,.24,.1,'triangle',150);if(k=='clear')[523,659,784,1047,1319].forEach((f,i)=>tone(f,i*.1,.35,.1,'triangle'));if(k=='grad')[1047,1319,1568,2093].forEach((f,i)=>tone(f,i*.07,.3,.07));
+ if(k=='stamp'){tone(140,0,.13,.22,'triangle',70)}}catch(e){}}
+const buzz=p=>{try{P.snd&&navigator.vibrate?.(p)}catch(e){}};
+function confetti(){if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;const c=['#e0606f','#4fb06c','#38a8ff','#ffd84a','#b79bf5'];for(let i=0;i<36;i++){const e=document.createElement('i');e.className='cf';e.style.cssText=`left:${Math.random()*100}%;background:${c[i%5]};--dx:${Math.random()*120-60}px;animation-delay:${Math.random()*.4}s`;document.body.append(e);setTimeout(()=>e.remove(),2500)}}
+
+/* ---- 단계 ---- */
+const ST=[['c',[0]],['q',[0]],['c',[1]],['q',[1]],['rc',[0,1]],['rq',[0,1]],['c',[2]],['q',[2]],['c',[3]],['q',[3]],['rc',[2,3]],['rq',[2,3]],['mix',[0,1,2,3]],['rc',[0,1,2,3]],['rq',[0,1,2,3]]];
+const nm=([k,u])=>({c:'빈칸학습 '+U[u[0]].t,q:'OX '+U[u[0]].t,rc:u.length>2?'마지막 점검: 틀린 곳 빈칸':'다시 외우기: 틀린 곳 빈칸',rq:u.length>2?'마지막 점검: 틀렸던 문제':'다시 풀기: 틀린 문제',mix:'섞어 풀기: 핵심 문제 전체'})[k];
+const isC=k=>k=='c'||k=='rc',core=q=>q.nm!=null?!!q.nm||q.f>=3:q.f>=2||(/노무사/.test(q.src)&&+q.src.slice(0,2)>=24),QM=Object.fromEntries(Q.map(q=>[q.n,q])),by=n=>QM[n],NQ={};N.forEach(n=>n.q.forEach(q=>NQ[q]=n));
+/* ---- 저장. q[번호]=[맞힘,틀림,마지막,시각,이번 바퀴에 틀림,헷갈림]
+   mine: 내 두문자 k:'d', 내 빈칸 k:'x', 오답노트 'w:번호' k:'w'{on,ok,sid,done,why,memo}. 지우면 del ---- */
+let S={v:1,step:0,round:1,q:{},sess:null,t:0,mine:{}},db=null,ready=false,tm,writing=false,again=false;
+const fix=o=>{o.mine=o.mine||{};for(const n in o.q){const r=o.q[n];if((r[1]||r[5])&&!o.mine['w:'+n])o.mine['w:'+n]={k:'w',on:1,ok:0,ts:r[3]||1}}return o},ok=o=>o&&o.v==1&&o.q;
+const merge=(a,b)=>{const n=(b.t||0)>(a.t||0)?b:a,o=n==a?b:a,q={...o.q},m={...(o.mine||{})};for(const k in n.q)if(!q[k]||(n.q[k][3]||0)>=(q[k][3]||0))q[k]=n.q[k];for(const k in n.mine||{})if(!m[k]||(n.mine[k].ts||0)>=(m[k].ts||0))m[k]=n.mine[k];return{...n,q,mine:m}};
+try{const o=JSON.parse(localStorage.getItem(KEY));if(ok(o))S=fix(o)}catch(e){}
+const P=Object.assign({z:1,pv:0,pz:1,lv:0,hot:false,both:false,mask:true,img:false,snd:true,dir:'A',order:'book',range:'all',chk:[],hl:false,hc:false,wf:'on',ws:'toc',lm:false},(()=>{try{return JSON.parse(localStorage.getItem(KEY+':ui'))}catch(e){}})());P.mask=true;try{const v=localStorage.getItem('cpla1:pv');if(v!=null)P.pv=v}catch(e){}if(P.pz==1&&innerWidth<=760&&!P.pzs)P.pz=1.4;
+const ui=()=>{try{localStorage.setItem(KEY+':ui',JSON.stringify(P))}catch(e){}},SVT={ok:'저장됨',ing:'저장 중',loc:'기기에만 저장',no:'저장 안 됨'};let SV='loc';const say=k=>{SV=k;const[c,t]=k=='no'?['no','저장 안 됨']:CPLA.status(),e=$('#sv2');if(e){e.textContent=t;e.className='sv '+c}};
+let lsBad=false;function save(){S.t=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){lsBad=true;say('no')}push()}
+function push(now){if(!db||!ready){if(!lsBad)say('loc');return}say('ing');clearTimeout(tm);tm=setTimeout(flush,now?0:900)}
+async function flush(){if(!db||!ready)return;if(writing){again=true;return}writing=true;let good=true;try{await db.doc('progress/'+UC.id).set(clone(S))}catch(e){good=false}writing=false;if(again){again=false;return push(1)}if(good)say('ok');else{say(lsBad?'no':'loc');clearTimeout(tm);tm=setTimeout(flush,15000)}}
+addEventListener('online',()=>SV!='ok'&&push(1));document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='hidden'&&SV=='ing'){clearTimeout(tm);flush()}});
+/* 하루 한 번, 그날 처음 받은 계정 기록을 따로 보관 */
+async function keepCopy(r){const d=new Date(),day=`${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`,k=KEY+':bk';try{if(localStorage.getItem(k)==day)return;await db.doc('backup/'+UC.id+'-'+day).set(r);localStorage.setItem(k,day)}catch(e){}}
+(async()=>{try{db=await window.claude?.use?.('db');if(!db)return;db.doc('progress/'+UC.id).onSnapshot(s=>{if(s.metadata?.fromCache)return;const first=!ready;ready=true;const r=s.exists?s.data():null;if(first&&ok(r))keepCopy(clone(r));
+ if(ok(r)&&(first||(r.t||0)>S.t)){const c=clone(r),nw=(c.t||0)>S.t;S=fix(merge(S,c));try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}if(nw&&!ED&&!DK&&!ad&&!/TEXTAREA|INPUT/.test(document.activeElement?.tagName)){open=null;draw()}}if(first)push()},()=>say('loc'))}catch(e){}})();
+const rec=n=>S.q[n]||[0,0,1,0,0,0],W=n=>S.mine['w:'+n],setW=(n,o)=>{S.mine['w:'+n]={k:'w',on:1,ok:0,...(W(n)||{}),...o,ts:Date.now()}};
+const uq=us=>us.flatMap(u=>U[u].q).map(by),bad=us=>uq(us).filter(q=>S.q[q.n]&&(us.length>2?rec(q.n)[4]||rec(q.n)[5]:!rec(q.n)[2]||rec(q.n)[5]));
+const wOn=()=>Q.filter(q=>W(q.n)?.on),got=()=>Q.filter(q=>S.q[q.n]&&rec(q.n)[2]&&!W(q.n)?.on).length;
+
+/* ---- 글자 필기 ---- */
+const BX={'[O]':'<span class="bx y">O</span>','[X]':'<span class="bx x">X</span>','[빈출]':'<span class="bx v">빈출</span>','[함정]':'<span class="bx x">함정</span>','[可]':'<span class="bx y">可</span>','[必]':'<span class="bx y">必</span>','[원칙]':'<span class="bx y">원칙</span>','[예외]':'<span class="bx x">예외</span>'};
+const plain=s=>s.replace(/\*\*|!!|\{\{|\}\}/g,'');
+function line(b,i,s,o){let out='',H=null,w=0,c=0,B=0,R=0;for(const p of s.split(/(\*\*|!!|\{\{|\}\}|\[(?:O|X|빈출|함정|可|必|원칙|예외)\])/)){if(!p)continue;
+  if(p=='**'){B^=1;const t=B?'<b>':'</b>';H==null?out+=t:H+=t}else if(p=='!!'){R^=1;out+=R?'<span class="rd">':'</span>'}else if(p=='{{')H='';else if(p=='}}'){out+=ED||!o.mask?H:`<button class="bk${P.mask?'':' o'}">${H}</button>`;H=null}else if(BX[p])out+=BX[p];
+  else{let h='';if(ED&&ED.k=='d')for(const x of p){const id=b+':'+i+':'+c++;h+=x==' '?x:`<span data-ch="${id}" class="${ED.L.some(l=>l.id==id)?'me':''}">${esc(x)}</span>`}
+   else for(const x of p.split(/(\s+)/)){if(!x.trim()){h+=x;continue}const id='x:'+b+':'+i+':'+w++,m=S.mine[id],on=m&&!m.del;h+=ED?`<span data-w="${id}" class="${on?'me':''}">${esc(x)}</span>`:on&&o.mask&&H==null?`<button class="bk me${P.mask?'':' o'}">${esc(x)}</button>`:esc(x)}
+   H==null?out+=h:H+=h}}return out}
+const noteT=(b,o={})=>`<div class="nt">${NT[b].map((l,i)=>{const hl=o.q&&(o.q.n==185?l[0]>9000:l[0]>=o.q.y[0]*1766&&l[0]<=o.q.y[1]*1766)&&l[1]!=0&&l[1]!='h';return`<p class="i${l[1]}${hl?' hl':''}">${line(b,i,l[2],o)}</p>`}).join('')}</div>`;
+/* ---- 교재 원본 글씨: 쪽 그림을 낱말 자리(tiles.js)대로 잘라 줄만 바꿔 놓는다. 글자를 옮겨 적지 않는다 ---- */
+const nzt=s=>s.replace(/[^가-힣0-9A-Za-z可必]/g,''),BI={};for(const b in BL)for(const x of BL[b])BI[x[0]]={id:x[0],t:x[1],tx:x[2],f:x[3],bd:x[4],b:BI[x[0]]?.b||b};
+const wk=(pg,w)=>`x:@${pg}:${Math.round(w[1]+w[3]/2)}:${Math.round(w[0]+w[2]/2)}`;
+/* 내 빈칸(이미지 위): 이웃한 낱말은 하나로 묶음 */
+function mineBl(b){const o=[];let c=null;const M=mine('x').filter(x=>x.id[2]=='@').map(x=>x.id.slice(3).split(':'));if(!M.length)return o;for(const[pg,i]of RG[b])TI[pg][i].w.forEach((w,j)=>{if(M.some(m=>m[0]==pg&&+m[1]>=w[1]&&+m[1]<=w[1]+w[3]&&+m[2]>=w[0]&&+m[2]<=w[0]+w[2])){if(c&&c.f[0][0]==pg&&c.f[0][1]==i&&c.f.at(-1)[2]==j-1)c.f.push([pg,i,j,w[0]+4,w[0]+w[2]-4]);else o.push(c={id:wk(pg,w),t:'m',tx:'',b,f:[[pg,i,j,w[0]+4,w[0]+w[2]-4]]})}else c=null});return o}
+/* 빈칸 단계 0 읽기 1 핵심 2 굵은 글씨까지 3 백지 */
+function blanksOf(b,lv){if(!lv)return[];if(lv==3)return RG[b].filter(([p,i])=>TI[p][i].k!='h'&&!TI[p][i].g).map(([p,i])=>{const P=TI[p][i],s=P.m&&P.w.length>1?1:0;return{id:`p:${p}:${i}`,t:'p',tx:'',b,f:P.w.slice(s).map((w,j)=>[p,i,j+s,w[0]+3,w[0]+w[2]-3])}});
+ const o=BL[b].map(x=>BI[x[0]]).filter(x=>lv==2||x.t!='b'),has=(p,i,j)=>o.some(x=>x.f.some(f=>f[0]==p&&f[1]==i&&f[2]==j));for(const m of mineBl(b)){m.f=m.f.filter(f=>!has(f[0],f[1],f[2]));if(m.f.length)o.push(m)}
+ const at=x=>RG[b].findIndex(r=>r[0]==x.f[0][0]&&r[1]==x.f[0][1])*1e4+x.f[0][2]*10+x.f[0][3]/1e4;return o.sort((x,y)=>at(x)-at(y))}
+/* 문단 하나. cov=[{id,t,f}] 덮을 빈칸, st(id)=덮개 모양 */
+function para(pg,i,o={}){const P=TI[pg][i],by={};(o.cov||[]).forEach(b=>b.f.forEach((f,k)=>{if(f[0]!=pg||f[1]!=i)return;const w=P.w[f[2]],n=b.f[k+1],p=b.f[k-1],J=q=>q&&q[0]==pg&&q[1]==i&&P.w[q[2]][1]==w[1];let l=f[3]-w[0]-2,r=f[4]-w[0]+2;if(J(p)&&p[2]==f[2]-1)l=0;if(J(n)&&n[2]==f[2]+1)r=w[2];l=Math.max(0,l);r=Math.min(w[2],r);(by[f[2]]=by[f[2]]||[]).push([b,l/w[2]*100,(r-l)/w[2]*100])}));
+ const ind=P.k=='t'?Math.min(18,Math.max(0,P.x-10)*.28):P.k=='h'?0:Math.min(26,Math.max(0,P.x-(UC.s2?69:12))*.3),z=P.z||(UC.s2&&P.k?1.13:1);
+ return`<p data-rp="${pg}:${i}" class="pg ${P.k?'c'+P.k:''} ${o.hl?'hl':''}" style="--i:url(u/${UC.id}/p/h${pg}.jpg);--f:${z};padding-left:calc(${ind+(P.k=='t'?8:P.k=='h'?8:2)}px + ${P.m}*var(--u)*var(--f));text-indent:calc(${-P.m}*var(--u)*var(--f))">${P.w.map((w,j)=>`<span class="w ${o.ed&&o.ed(pg,w)?'me':''}" ${o.ed?`data-w="${wk(pg,w)}"`:''} style="--x:${w[0]};--y:${w[1]};--w:${w[2]};--h:${w[3]};--d:${w[4]}">${(by[j]||[]).map(([b,l,r])=>`<button class="bl ${b.t=="k"?"":"b"+b.t} ${o.st?o.st(b.id):''}" data-bl="${b.id}" aria-label="빈칸" style="left:${l}%;width:${r}%"></button>`).join('')}</span>`).join('')}</p>`}
+const im=h=>`<div class="im">${h}</div>`;
+/* 교재 쪽 그대로: 줄을 바꾸지 않고 쪽 그림 위에 빈칸을 덮는다. 좌표 1/2300 쪽 너비 */
+const PX={};for(const p in TI)if(TI[p].length){const w=TI[p].filter(q=>!q.z).flatMap(q=>q.w);if(w.length)PX[p]=[Math.max(0,Math.min(...w.map(x=>x[0]))-24),Math.min(2300,Math.max(...w.map(x=>x[0]+x[2]))+24)]}
+const pageNote=(b,o={})=>{const G=[];for(const[p,i]of RG[b])(G.find(g=>g[0]==p)||(G.push([p,[]]),G.at(-1)))[1].push(i);
+ return G.map(([p,I])=>{const W=I.flatMap(i=>TI[p][i].w),y0=Math.max(0,Math.min(...W.map(w=>w[1]))-10),y1=Math.max(...W.map(w=>w[1]+w[3]))+10,[x0,x1]=PX[p],w=x1-x0,h=y1-y0,X=v=>(v-x0)/w*100,Y=v=>(v-y0)/h*100;
+  const box=(l,t,r,b2)=>`left:${X(l)}%;top:${Y(t)}%;width:${(r-l)/w*100}%;height:${(b2-t)/h*100}%`;
+  return`<div class="pv"><div class="pvi" style="aspect-ratio:${w}/${h}"><img loading="lazy" alt="${UC.pn(p)}" src="u/${UC.id}/p/${UC.pv(p)}.jpg" style="width:${2300/w*100}%;left:${-x0/w*100}%;top:${-y0/h*100}%">${I.map(i=>{const q=TI[p][i].w;return`<i class="pz" data-rp="${p}:${i}" style="${box(Math.min(...q.map(v=>v[0])),Math.min(...q.map(v=>v[1])),Math.max(...q.map(v=>v[0]+v[2])),Math.max(...q.map(v=>v[1]+v[3])))}"></i>`}).join('')}${(o.cov||[]).flatMap(c=>c.f.map((f,k)=>{if(f[0]!=p||!I.includes(f[1]))return'';const q=TI[p][f[1]].w[f[2]],n=c.f[k+1],j=n&&n[0]==p&&n[1]==f[1]&&n[2]==f[2]+1&&TI[p][f[1]].w[n[2]][1]==q[1];return`<button class="bl ${c.t=='k'?'':'b'+c.t} ${o.st?o.st(c.id):''}" data-bl="${c.id}" aria-label="빈칸" style="${box(f[3]-2,q[1],j?n[3]+1:f[4]+2,q[1]+q[3])}"></button>`})).join('')}</div></div>`}).join('')};
+const pvSeg=()=>`<div style="margin-top:8px">${seg('pv',[[0,'큰 글씨로'],[1,'교재 쪽 그대로']])}${+P.pv?'<p class="s" style="margin-top:4px">위쪽 「가」를 누르면 커지고, 옆으로 밀어서 볼 수 있습니다</p>':''}</div>`;
+const note=(b,o={})=>+P.pv&&!o.ed&&!o.q?pageNote(b,o):im(RG[b].map(([p,i])=>{const P=TI[p][i],hl=o.q&&P.k!='h'&&!P.g&&P.y1/1626>=o.q.y[0]-.004&&P.y/1626<=o.q.y[1]+.004;return para(p,i,{...o,hl})}).join(''));
+/* 빈칸 하나만 보기(고르기 보기용) */
+const chipIm=b=>`<span class="im one" style="--i:url(u/${UC.id}/p/h${b.f[0][0]}.jpg)">${b.f.map(f=>{const w=TI[f[0]][f[1]].w[f[2]];return`<span class="w" style="--x:${f[3]-3};--y:${w[1]};--w:${f[4]-f[3]+6};--h:${w[3]};--d:${w[4]}"></span>`}).join('')}</span>`;
+const stem=n=>im(para(...QI[n])+(typeof QS!='undefined'&&QS[n]?`<div class="qs">${para(...QS[n])}</div>`:'')),exIm=n=>EI[n]?im(para(...EI[n])):'<p style="font-size:15px">개념서 날개 문제라 해설이 따로 없습니다. 아래 버튼에서 해당 부분을 확인하세요.</p>';
+/* ---- 교재 그림 ---- */
+function crop(p,y0,y1,o={}){const[W,H]=GEO.size[p],od=+p.slice(1)%2,x0=o.x0??(p[0]=='s'?(od?.05:.12):/[la]/.test(p[0])?.06:.05),x1=o.x1??(p[0]=='s'?.98:.95),w=x1-x0,h=y1-y0;
+ return`<div class="crop" style="aspect-ratio:${w*W}/${h*H}"><img loading="lazy" alt="교재 ${p.slice(1)}쪽" src="u/${UC.id}/p/${p}.jpg" style="width:${100/w}%;left:${-x0/w*100}%;top:${-y0/h*100}%">${o.band?`<span class="band" style="left:5%;width:92%;top:${(o.band[0]-y0)/h*100}%;height:${(o.band[1]-o.band[0])/h*100}%"></span>`:''}</div>`}
+const blk=(b,o={})=>B[b][1].map(([p,a,c])=>crop(p,a/1766,c/1766,{band:o.q&&o.q.y[0]>=a/1766-.01&&o.q.y[1]<=c/1766+.01?o.q.y:null})).join('');
+
+/* ---- 아래에서 올라오는 교재 창 ---- */
+function ref(r){const e=$('#ref');e.hidden=!r;$('#body').classList.toggle('ref',!!r);$('#veil').classList.toggle('on',!!r);if(!r){e.innerHTML='';return}
+ let t='',h='',x='';const bt=(o,l,d)=>`<button class="chip" data-r='${JSON.stringify(o)}' ${d?'disabled':''}>${l}</button>`;
+ if(r.k=='b'){const q=r.n&&by(r.n);t=UC.nb+' '+[...new Set(B[r.b][1].map(a=>a[0].slice(1)))].join('·')+'쪽';h=note(r.b,{q});x=bt({k:'p',p:B[r.b][1][0][0]},'이 쪽 전체')}
+ if(r.k=='p'){const L=UC.pages.find(l=>l.includes(r.p))||[r.p],i=L.indexOf(r.p);t=UC.pn(r.p);h=`<div class="zoom">${crop(r.p,.02,.98,{x0:0,x1:1})}</div>`;if(L.length>1)x=bt({k:'p',p:L[i-1]},'앞쪽',!i)+bt({k:'p',p:L[i+1]},'뒤쪽',i==L.length-1)}
+ if(r.k=='l'){t=UC.law+' 제'+r.l+'조 '+LT[r.l].t;h=lawH(r.l,r.n)}
+ if(r.k=='li'){t='제'+r.l+'조 교재 그림';h=`<div class="zoom">${LAW[r.l][1].map(a=>crop(a[0],a[1]/100,a[2]/100)).join('')}</div>`}
+ if(r.k=='s'){const s=S2[r.s];t='2차 교재 '+s[1].slice(1)+'쪽';h=`<p class="s">${s[0]}</p><div class="zoom">${crop(s[1],s[2]/100,s[3]/100)}</div>`;x=bt({k:'p',p:s[1]},'이 쪽 전체')}
+ if(r.k=='d'){const d=DU.find(d=>d.id==r.d);t=d.g+' '+d.pg+'쪽';h=`<div class="zoom">${crop(d.s[0],d.s[1]/100,d.s[2]/100)}</div>`}
+ e.innerHTML=`<div class="hd"><b class="sp">${t}</b>${/class="zoom"/.test(h)?'<button class="chip" id="zb">크게</button>':''}<button class="tb" id="xb">닫기</button></div>${h}<div class="row" style="margin-top:12px">${x}</div>`;e.scrollTop=0;const H=e.querySelector('.hl');if(H&&e.scrollHeight>e.clientHeight)e.scrollTop=Math.max(0,H.offsetTop-90)}
+
+/* ---- 목차·두문자 ---- */
+let T='toc',V={k:(()=>{try{const g=sessionStorage.getItem('cpla1:go');sessionStorage.removeItem('cpla1:go');return g?'step':'home'}catch(e){return'home'}})()},SD=false,ad=null,open=null,ED=null,DK=null,CB=0,WO=null;const OP=new Set();
+const kids=i=>{const r=[];for(let j=i;j<N.length&&(j==i||N[j].lv>N[i].lv);j++)if(N[j].id)r.push(N[j]);return r};
+function side(){$('#body').classList.toggle('sd',SD&&mob());document.querySelectorAll('#side .seg [data-t]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.t==T));$('#tree').innerHTML=T=='dm'?dm():toc();nav()}
+const IC={home:'<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>',step:'<path d="M4 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4zM20 5h-3a3 3 0 0 0-3 3"/><path d="M20 5v13h-6"/>',toc:'<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',w:'<path d="M5 4h14v16H5z"/><path d="m9 9 6 6m0-6-6 6"/>',dm:'<path d="M5 19 10 5h1l5 14M7 14h7M19 8v8"/>',l:'<path d="M12 4v16M7 20h10M5 8h14M5 8l-2 6h5zM19 8l-3 6h5z"/>'};
+function nav(){const c=SD?T:ad?'step':V.k=='w'||V.k=='l'?V.k:V.k=='home'?'home':'step',w=wOn().length;$('#nav').innerHTML=[['home','과목'],['step','학습'],['w','오답'],['dm','두문자'],['l','조문']].map(([k,t])=>`<button data-v2="${k}" aria-current="${c==k}"><svg viewBox="0 0 24 24" aria-hidden="true">${IC[k]}</svg>${t}${k=='w'&&w?`<em>${w}</em>`:''}</button>`).join('');
+ const g=got();$('#ttl').textContent=V.k=='home'?'과목':UC.name;$('#pg').innerHTML=`<span class="pgt"><span>정복 ${g}/${Q.length}</span><button id="sv2" class="sv ${SV=='no'?'no':CPLA.status()[0]}">${SV=='no'?'저장 안 됨':CPLA.status()[1]}</button></span><div><b style="width:${g/Q.length*100}%"></b></div>`;$('#so').innerHTML=`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/>${P.snd?'<path d="M16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/>':'<path d="m17 9 5 6m0-6-5 6"/>'}</svg>`;$('#so').setAttribute('aria-label',P.snd?'소리 끄기':'소리 켜기')}
+function toc(){const row=n=>{const L=kids(n.i).flatMap(k=>k.q),w=L.filter(q=>W(q)?.on).length,g=L.filter(q=>S.q[q]&&rec(q)[2]&&!W(q)?.on).length,c=L.length?`<span class="c ${g==L.length?'ok':''}">${w?`<b>오답 ${w}</b> `:''}${g==L.length?'정복':g+'/'+L.length}</span>`:`<span class="c">${UC.s2?'2차만':''}</span>`;
+ return`<button class="nd ${n.lv==1?'t1':'l'+n.lv} ${V.k=='n'&&V.i==n.i?'on':''}" data-n="${n.i}"><span>${n.t}</span>${n.hot?'<span class="hot">빈출</span>':''}${UC.s2&&n.id&&!n.s.length?'<span class="on1">1차만</span>':''}${c}</button>`},off=a=>a.map(x=>`<div class="t0"><span>${x[0]}</span><span>${x[1]}</span></div>`).join('');
+ return N.map(row).join('')+`<details><summary>${UC.s2?'2차 목차 전체 (아직 안 들어간 단원)':'아직 안 들어간 단원'}</summary>${T2.map(([t,L])=>`<details><summary>${t}</summary>${L.map(x=>`<div class="t0"><span>${x}</span></div>`).join('')}</details>`).join('')}${REST.map(([t,L])=>`<details><summary>${t}</summary>${L.map(x=>`<div class="t0"><span>${x}</span></div>`).join('')}</details>`).join('')}</details>`}
+const mine=k=>Object.entries(S.mine).filter(([,o])=>o.k==k&&!o.del).map(([id,o])=>({id,...o}));
+const up=(i,lv)=>{for(let j=i;j>=0;j--)if(N[j].lv==lv)return N[j];return N[0]},th=n=>UC.s2?up(n.i,1).t.split(' ')[0]:'',sec=n=>th(n)+' '+up(n.i,2).t;
+const dn=d=>ND[d.nd]||(Number.isInteger(d.o)&&N[d.o]?.id?N[d.o]:null)||N.find(n=>n.id&&n.t==d.cue)||ND.n1;
+const dms=()=>[...mine('d').map(d=>({...d,n:dn(d),own:1})).sort((a,b)=>a.n.i-b.n.i||a.ts-b.ts).map(d=>({...d,g:sec(d.n)})),...DU];
+const seg=(k,o)=>`<div class="seg">${o.map(([v,t])=>`<button data-p="${k}:${v}" aria-pressed="${P[k]==v}">${t}</button>`).join('')}</div>`,ansH=l=>l.a?`<span>${esc(l.a)}</span>`:l.ln?crop(l.p,l.ln[1]-.002,l.ln[3]+.002,{x0:Math.max(0,l.ln[0]-.01),x1:Math.min(1,l.ln[2]+.01)}):'';
+function dm(){const L=dms(),G=[...new Set(L.map(d=>d.g))];return`<div class="dmctl"><div class="r"><span class="k">범위</span>${seg('range',[['all','전체 '+L.length],['chk','체크한 것 '+L.filter(d=>P.chk.includes(d.id)).length]])}</div><div class="r"><span class="k">순서</span>${seg('order',[['book','교재 순서'],['rand','무작위'],['here','여기서부터']])}</div><div class="r"><span class="k">방향</span>${seg('dir',[['A','주제→두문자'],['B','두문자→내용']])}</div>
+ <div class="r"><button class="tb pri" data-a="dq">퀴즈 시작</button><button class="tb" data-a="mkd">＋내 두문자</button></div><div class="r"><button class="chip" data-p="hl:t" aria-pressed="${P.hl}">글자 가리기</button><button class="chip" data-p="hc:t" aria-pressed="${P.hc}">주제 가리기</button></div></div>`
+ +(()=>{const one=g=>{const l=L.filter(d=>d.g==g);return`<label class="dmg1"><input type="checkbox" data-g="${g}" ${l.every(d=>P.chk.includes(d.id))?'checked':''}>${g}<span class="n">${l.length}</span></label>`+l.map(d=>{const o=OP.has(d.id);return`<div class="dmg3">${P.hc&&!o?'○○○○':esc(d.cue)}</div><button class="dmit ${d.own?'own':''}" data-d="${d.id}" aria-expanded="${o}"><span class="lt2">${d.L.map(x=>P.hl&&!o?'○':esc(x.c||'□')).join(' ')}</span>${d.own?'':`<span class="s">${d.pg}쪽</span>`}${P.order=='here'?`<span class="chip" data-h="${d.id}">여기서</span>`:''}</button>`
+ +(o?`<div class="dmx">${d.L.map((l,i)=>`<div class="dmr"><span class="i">${i+1}</span>${d.own?`<input class="dml" maxlength="2" aria-label="${i+1}번째 글자" data-e="${d.id}:${i}" value="${esc(l.c)}">`:`<span class="dml">${l.c}</span>`}<div>${ansH(l)}</div></div>`).join('')}<div class="row"><button class="chip" data-one="${d.id}">이것만 풀기</button>${d.own?`<button class="chip" data-a="cue" data-id="${d.id}">주제 고치기</button><button class="chip" data-del="${d.id}">지우기</button>`:`<button class="chip" data-r='{"k":"d","d":"${d.id}"}'>교재 그림</button>`}</div></div>`:'')}).join('')};
+ const mk=n=>{const f=kids(n.i).find(k=>k.b.length);return f?`<div class="t0" style="align-items:center"><span>${n.t}</span><button class="chip" style="margin-left:auto;flex:none" data-mk="${n.i}">＋만들기</button></div>`:''};
+ return N.filter(n=>n.lv<3).map(n=>n.lv==1?`<div class="th">${n.t}</div>`:G.includes(sec(n))?one(sec(n))+mk({...n,t:'이 항목에 더 만들기'}):mk(n)).join('')+(DU.length?'<div class="th">다른 단원 (교재 두문자)</div>':'')+DU.map(d=>d.g).filter((g,i,a)=>a.indexOf(g)==i).map(one).join('')})()}
+
+/* ---- 본문 ---- */
+const main=(h,dock,keep)=>{const m=$('#m'),y=m.scrollTop,d=$('#dock');m.className=ED?'edit':'';m.innerHTML=h;d.hidden=!dock;d.innerHTML=dock?`<div>${dock}</div>`:'';m.scrollTop=keep?y:0;RDm()};
+const go1=(a,t)=>`<div class="row"><button class="tb pri" data-a="${a}">${t}</button></div>`;
+function draw(keep){if(!keep)document.querySelectorAll('.cf').forEach(e=>e.remove());side();if(DK)return deck();if(ad)return quiz(ad);const k=V.k;if(k=='lx'&&LX)return learn(keep);if(k=='home')return home();if(k=='w')return wrong(keep);if(k=='l')return law();if(k=='n')return notes(kids(V.i),N[V.i].lv==1?'THEME '+N[V.i].t:N[V.i].t,null,keep);
+ return map(keep)}
+const head=()=>`<h2>${nm(ST[S.step])}</h2>`;
+const OPN=new Set();
+function notes(L0,title,step,keep){const typed=ED&&ED.k=='d',hasHot=L0.some(n=>n.hot),L=P.hot&&hasHot&&!ED?L0.filter(n=>n.hot):L0,bs=[...new Set(L.flatMap(n=>n.b))];
+ const tool=ED?`<p style="font-weight:600;margin-top:8px">${ED.k=='d'?(ED.L.length?'고른 글자: '+esc(ED.L.map(x=>x.c).join(' ')):'두문자로 쓸 글자를 차례로 누르세요'):'가릴 말을 누르세요. 다시 누르면 풀립니다'}</p>`:`<div style="margin-top:10px">${seg('lv',UC.lvs)}</div>${pvSeg()}<div class="bar">${hasHot?`<button class="chip" data-p="hot:t" aria-pressed="${!!P.hot}">빈출만 보기</button>`:''}${RD.ok&&bs.length?rdBtn(bs):""}<button class="chip" data-a="mkb">＋빈칸</button><button class="chip" data-a="mkd">＋두문자</button></div>`;
+ const qs=L.flatMap(n=>n.q);let h=`<div><h2>${title}</h2>${tool}</div>`;
+ for(const n of L){const laws=LN.filter(x=>x[0]==n.id).map(x=>x[1]),dd=dms().filter(d=>d.own&&d.n==n);h+=`<section class="pn"><h3 ${L.length==1?'hidden':''}>${n.t}${n.hot?'<span class="hot">빈출</span>':''}</h3>`;
+  if(n.b.length)h+=n.b.map(b=>typed?noteT(b):note(b,ED?{ed:edOn}:{cov:blanksOf(b,+P.lv),st:id=>OPN.has(id)?'op':weak(id)?'wk':''})).join('');
+  if(n.s.length&&!ED)h+=`<details ${n.b.length?'':'open'}><summary>2차 교재 ${n.s.map(s=>s[0].slice(1)).join('·')}쪽</summary><div class="zoom">${n.s.map(s=>crop(s[0],s[1]/100,s[2]/100)).join('')}</div></details>`;
+  if(!ED)h+=`<div class="row" style="margin-top:10px">${n.q.length&&L.length>1?`<button class="chip" data-ad="${n.q}">${n.q.length}문제 풀기</button>`:''}${!n.q.length?'<span class="s">1차 문제 없음</span>':''}${laws.map(l=>`<button class="chip" style="color:var(--st)" data-r='{"k":"l","l":${l}}'>제${l}조</button>`).join('')}${dd.map(d=>`<button class="chip" style="color:var(--dm)" data-od="${d.id}">두문자 ${esc(d.L.map(x=>x.c).join(''))}</button>`).join('')}${n.b.length?`<button class="chip" data-r='{"k":"p","p":"${B[n.b[0]][1][0][0]}"}'>쪽 전체</button>`:''}</div>`;h+='</section>'}
+ main(h,ED?`<div class="row">${ED.k=='d'?`<button class="tb" data-a="edu" ${ED.L.length?'':'disabled'}>한 글자 취소</button>`:''}<button class="tb pri" data-a="edx">완료</button></div>`:bs.length?`<div class="row"><button class="tb pri" data-a="lrn">빈칸 외우기</button>${qs.length?`<button class="tb" data-ad="${qs}">${qs.length}문제 풀기</button>`:''}</div>`:qs.length?`<div class="row"><button class="tb pri" data-ad="${qs}">${qs.length}문제 풀기</button></div>`:'',keep)}
+const edOn=(pg,w)=>mine('x').some(x=>{if(x.id[2]!='@')return 0;const m=x.id.slice(3).split(':');return m[0]==pg&&+m[1]>=w[1]&&+m[1]<=w[1]+w[3]&&+m[2]>=w[0]&&+m[2]<=w[0]+w[2]});
+
+/* ---- 빈칸 외우기: 읽기 → 고르기 → 떠올리기. 모른 빈칸은 S.mine['b:빈칸'] k:'b'{on,n} ---- */
+const weak=id=>{const o=S.mine['b:'+id];return o&&!o.del&&o.on},setB=(id,ok)=>{if(id[0]=='p')return;const o=S.mine['b:'+id]||{n:0};S.mine['b:'+id]={k:'b',on:ok?0:1,n:(o.n||0)+(ok?0:1),ts:Date.now()}};
+const CORE=Object.values(BI).filter(b=>b.t!='b'),known=()=>CORE.filter(b=>{const o=S.mine['b:'+b.id];return o&&!o.on&&!o.p}).length,WK=()=>Object.values(BI).filter(b=>weak(b.id));
+/* 헷갈리는 짝: 보기로 함께 내놓음 */
+const DX=Object.fromEntries(Object.entries(UC.dx).map(([k,v])=>[nzt(k),v.split('|').map(nzt)]));
+const UQ=(()=>{const m=new Map;for(const b of CORE)if('rk'.includes(b.t)&&!m.has(nzt(b.tx)))m.set(nzt(b.tx),b);return m})();
+function opts(b){const k=nzt(b.tx),o=[],ok=x=>x&&nzt(x.tx)!=k&&!o.includes(x);for(const d of DX[k]||[]){const x=UQ.get(d);if(ok(x))o.push(x)}
+ const n=k.length||4,pool=shuf([...UQ.values()].filter(x=>{const t=nzt(x.tx);return ok(x)&&!t.includes(k)&&!k.includes(t)&&!(b.b.startsWith('b32')&&x.b.startsWith('b32'))&&!(x.b==b.b&&x.t=='r')}));pool.sort((x,y)=>Math.abs(nzt(x.tx).length-n)-Math.abs(nzt(y.tx).length-n));
+ const ty=x=>TI[x.f[0][0]][x.f[0][1]].k+x.bd,sm=pool.filter(x=>ty(x)==ty(b)&&Math.abs(nzt(x.tx).length-n)<=4),pl=sm.length>=3-o.length?sm:pool;for(const x of shuf(pl.slice(0,9)))if(o.length<3)o.push(x);return shuf([b,...o.slice(0,3)])}
+/* ---- 소리로 읽기: 클로드 목소리(tts), 없으면 기기 목소리. 교재 글자층(TX)을 읽는다 ---- */
+const RD={ok:false,on:false,L:[],i:0,run:0,pause:false,t:null,bad:false,dev:typeof speechSynthesis!='undefined'&&typeof SpeechSynthesisUtterance!='undefined'};RD.ok=RD.dev;
+(async()=>{try{RD.t=await window.claude?.use?.('tts')}catch(e){}if(RD.t){try{RD.t.onLine(x=>{if(RD.on&&x.id!=null){const k=RD.L.findIndex(l=>l.id==x.id);if(k>=0){RD.i=k;RDm(1)}}})}catch(e){}if(!RD.ok){RD.ok=true;if(!ED&&!ad&&!DK)draw(true)}}})();
+const rdBtn=bs=>`<button class="chip rdb" data-rd="${bs}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/></svg>소리로 듣기</button>`;
+const RT=[1,1.25,1.5,.8];
+function RDm(sc){const b=$('#rdbar');document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'));if(!RD.on){b.hidden=true;return}
+ if(!RD.L.some(l=>document.querySelector(`#m [data-rp="${l.id}"]`)))return rdStop();
+ const id=RD.L[RD.i]?.id,e=id&&document.querySelector(`#m [data-rp="${id}"]`);
+ if(e){e.classList.add('now');if(sc){const a=e.getBoundingClientRect(),r=$('#m').getBoundingClientRect();if(a.top<r.top+10||a.bottom>r.bottom-20)$('#m').scrollTop+=a.top-r.top-r.height*.2}}
+ b.hidden=false;b.innerHTML=`<button class="chip" data-ra="p">${RD.pause?'이어서 듣기':'잠깐 멈춤'}</button><button class="chip" data-ra="r" aria-label="읽는 빠르기">${P.rt||1}배</button><span class="s sp">${Math.min(RD.i+1,RD.L.length)}/${RD.L.length}</span><button class="chip" data-ra="x">그만 듣기</button>`}
+function rdStop(){RD.run++;RD.on=false;RD.pause=false;try{RD.t?.stop()}catch(e){}try{RD.dev&&speechSynthesis.cancel()}catch(e){}$('#rdbar').hidden=true;document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'))}
+function rdGo(L,i){rdStop();RD.L=L;RD.i=i;RD.on=true;RDm(1);const r=RD.run;setTimeout(()=>RD.on&&RD.run==r&&rdRun(),80)}
+function rdStart(bs){const L=bs.flatMap(b=>RG[b]).filter(([p,i])=>TX[p]?.[i]).map(([p,i])=>({id:p+':'+i,text:TX[p][i]}));L.length?rdGo(L,0):toast('읽을 글이 없습니다')}
+async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD.on&&RD.run==run;
+ while(live()&&RD.i<RD.L.length){
+  if(RD.t&&!RD.bad){let n=0,c=0;const from=RD.i,B=[];while(from+n<RD.L.length&&(n==0||c+RD.L[from+n].text.length<1700)){c+=RD.L[from+n].text.length;B.push({text:RD.L[from+n].text,id:RD.L[from+n].id});n++}
+   try{await RD.t.speak(B,{language:'ko',rate:P.rt||1});if(!live())return;RD.i=from+n}
+   catch(e){if(!live())return;const k=e&&e.code;if(/stopped|replaced|time_limit/.test(k||''))return rdStop();if(k=='busy'){rdStop();return toast('말로 입력하는 중에는 읽을 수 없습니다')}
+    if(!RD.dev){rdStop();return toast(k=='rate_limited'?'잠시 뒤에 다시 눌러 주세요':'지금은 소리로 읽을 수 없습니다')}RD.bad=true}}
+  else{const ok=await new Promise(res=>{const u=new SpeechSynthesisUtterance(RD.L[RD.i].text);u.lang='ko-KR';u.rate=P.rt||1;const v=speechSynthesis.getVoices().find(v=>/^ko/i.test(v.lang));if(v)u.voice=v;u.onend=()=>res(1);u.onerror=()=>res(0);RD.u=u;speechSynthesis.speak(u)});if(!live())return;if(!ok){rdStop();return toast('이 기기에서는 소리로 읽을 수 없습니다')}RD.i++}
+  if(live()&&RD.i<RD.L.length)RDm(1)}
+ if(live()){rdStop();toast('다 읽었습니다')}}
+function rdAct(a){const T=RD.t&&!RD.bad;if(a=='x')return rdStop();
+ if(a=='p'){RD.pause=!RD.pause;try{T?RD.pause?RD.t.pause():RD.t.resume():RD.pause?speechSynthesis.pause():speechSynthesis.resume()}catch(e){}return RDm()}
+ P.rt=RT[(RT.indexOf(P.rt||1)+1)%4];ui();if(T){try{RD.t.setRate(P.rt)}catch(e){}RDm()}else rdGo(RD.L,RD.i)}
+let LX=null;
+/* items=[{n:목차,b:[구역]}] */
+function items(ns){const seen=new Set();return ns.map(n=>({n,b:n.b.filter(b=>!seen.has(b)&&seen.add(b))})).filter(x=>x.b.length)}
+function learnStart(it,o={}){LX={it,i:0,m:0,lv:1,w:0,r:0,...o};LX.i=Math.min(LX.i,Math.max(0,it.length-1));loadIt();ad=null;DK=null;SD=false}
+const keepL=()=>{const X=LX;if(!X||!X.path)return;S.lx={path:X.path,rv:X.rv?1:0,m:X.m,lv:X.lv,q:X.m?X.q:[],op:X.m?[...X.op]:[],st:X.m?X.st:{},ts:Date.now()};save()},dropL=()=>{if(S.lx){S.lx=null;save()}};
+const lxFor=(id,rv)=>{const o=S.lx;return o&&o.path==id&&!!o.rv==!!rv?o:null};
+function backL(o){const X=LX;if(!X||!o)return;X.m=o.m;X.lv=o.lv||X.lv;loadIt();if(!o.m)return;const ids=new Set(X.L.map(b=>b.id)),q=(o.q||[]).filter(i=>ids.has(i));X.st=Object.fromEntries(Object.entries(o.st||{}).filter(([k])=>ids.has(k)));X.op=new Set((o.op||[]).filter(i=>ids.has(i)&&!q.includes(i)));X.q=q}
+function loadIt(){if(RD.on)rdStop();const X=LX,I=X.it[X.i];if(!I)return;let L=I.b.flatMap(b=>blanksOf(b,X.lv));if(X.only)L=L.filter(b=>X.only.has(b.id));if(X.m==1)L=L.filter(b=>b.t!='c'&&b.t!='m');X.L=L;X.q=L.map(b=>b.id);X.op=new Set();X.st={};X.see=0;X.op4=null;X.pk=null}
+const curB=()=>LX.L.find(b=>b.id==LX.q[0]);
+function learn(keep){const X=LX;if(X.i>=X.it.length)return learnEnd();const I=X.it[X.i],n=I.n,c=X.m?curB():null,T=X.L.length,dn=X.m?T-new Set(X.q).size:0;
+ if(X.m&&!c)return itemDone();
+ const st=id=>X.op.has(id)?'op '+(X.st[id]||''):id==X.q[0]?'cur':'';
+ main(`<div>${X.step!=null?`<p class="s">${S.round}바퀴 · ${S.step+1}/${ST.length}단계 · ${X.i+1}/${X.it.length}번째 항목</p>`:`<p class="s">${X.path?(X.rv?'틀렸던 곳 다시 보기':nS(X.path).n+1+'회독'):`${X.i+1}/${X.it.length}번째 항목`}</p>`}<h2>${th(n)} ${n.t}${n.hot?' <span class="hot">빈출</span>':''}</h2>${RD.ok&&!X.m?rdBtn(I.b):''}
+ <div class="seg" style="margin-top:10px">${['읽기','고르기','떠올리기'].map((t,i)=>`<button data-lm="${i}" aria-pressed="${X.m==i}">${t}</button>`).join('')}${X.path&&n.q.length?`<button data-a="pq">문제</button>`:''}</div>${X.m?'':pvSeg()}${X.m?`<div class="lb"><b style="width:${T?dn/T*100:0}%"></b></div>`:''}</div>
+ <section class="pn">${I.b.map(b=>note(b,X.m?{cov:X.L,st}:{})).join('')}</section>
+ ${X.m?'':`${n.s.length?`<section class="pn"><details ${X.i==0&&0?'open':''}><summary>2차 교재로 더 이해하기 (${n.s.map(s=>s[0].slice(1)).join('·')}쪽)</summary><div class="zoom">${n.s.map(s=>crop(s[0],s[1]/100,s[2]/100)).join('')}</div></details></section>`:''}<div class="row" style="margin-top:10px">${LN.filter(x=>x[0]==n.id).map(x=>`<button class="chip" style="color:var(--st)" data-r='{"k":"l","l":${x[1]}}'>제${x[1]}조 보기</button>`).join('')}${[...new Set(I.b.flatMap(b=>RG[b].map(r=>r[0])))].map(p=>`<button class="chip" data-r='{"k":"p","p":"${p}"}'>${p.slice(1)}쪽 전체</button>`).join('')}${X.path?'':'<button class="chip" data-a="lskip">이 항목 건너뛰기</button>'}</div>`}`,
+ !X.m?I.b.some(b=>blanksOf(b,X.lv).length)?'<button class="tb pri" style="width:100%" data-lm="1">읽었어요, 빈칸 채우기</button>':'<button class="tb pri" style="width:100%" data-a="'+(X.path?'pq':'lnext')+'">읽었어요, 다음으로</button>':
+ X.m==1?(c.t=='o'?`<div class="ox sm">${['O','X'].map(v=>`<button data-pk="${v}" class="${X.pk==v?(v==c.tx?'y':'n'):''}">${v}</button>`).join('')}</div>`:`<div class="op4">${(X.op4=X.op4||opts(c)).map((b,i)=>`<button data-pk="${i}" class="${X.pk!=null&&b==c?'y':X.pk==i?'n':''}">${chipIm(b)}</button>`).join('')}</div>`):
+ X.see?'<div class="row"><button class="tb o" data-lk="1">알았음</button><button class="tb x" data-lk="0">몰랐음</button></div>':'<button class="tb pri" style="width:100%" data-a="lsee">빈칸을 누르거나 여기를 누르면 정답</button>',keep);
+ if(X.m){const e=$('.bl.cur')||$(`[data-bl="${CSS.escape(X.q[0])}"]`),m=$('#m');if(e){const a=e.getBoundingClientRect(),r=m.getBoundingClientRect();if(a.top<r.top+60||a.bottom>r.bottom-50)m.scrollTop+=a.top-r.top-r.height*.4;const v=e.closest('.pv');if(v&&v.scrollWidth>v.clientWidth+4){const c=v.getBoundingClientRect();if(a.left<c.left+10||a.right>c.right-10)v.scrollLeft+=a.left-c.left-c.width*.3}}}}
+function pickOp(v){const X=LX,c=curB();if(!c||X.pk!=null)return;const ok=c.t=='o'?v==c.tx:X.op4[+v]==c;X.pk=v;X.op.add(c.id);judge(c,ok);learn(true);setTimeout(()=>{if(LX!=X||X.pk==null)return;adv(c,ok)},ok?420:1300)}
+function judge(c,ok){const X=LX;X.st[c.id]=ok?(X.st[c.id]=='g'||!X.st[c.id]?'g':'h'):'n';if(ok){X.r++;CB++;snd('ok',CB);buzz(12);if(CB%10==0){snd('combo');toast(CB+'칸 연속')}}else{X.w++;CB=0;snd('ng');buzz(50)}if(X.m==2||!ok)setB(c.id,ok&&X.st[c.id]=='g');else if(c.id[0]!='p'&&!S.mine['b:'+c.id])S.mine['b:'+c.id]={k:'b',on:0,n:0,p:1,ts:Date.now()};save()}
+/* 모른 빈칸은 네 칸 뒤에 다시 가려서 나온다 */
+function adv(c,ok){setTimeout(keepL);const X=LX;X.q.shift();X.pk=null;X.op4=null;X.see=0;if(!ok){X.q.splice(Math.min(4,X.q.length),0,c.id);if(X.q[0]!=c.id||X.q.length==1)X.op.delete(c.id)}learn(true)}
+function itemDone(){const X=LX;X.nd=1;snd('stamp');const ms=X.L.filter(b=>X.st[b.id]&&X.st[b.id]!='g').length,last=X.i==X.it.length-1;
+ const st=id=>'op '+(X.st[id]||'');main(`<div><h2>${X.m==1?'고르기':'떠올리기'} 완료</h2><p class="s">${X.L.length}칸 중 한 번에 맞힌 것 ${X.L.length-ms}칸${ms?` · 붉은 칸 ${ms}개가 틀렸던 곳입니다`:''}</p></div><section class="pn">${X.it[X.i].b.map(b=>note(b,{cov:X.L,st})).join('')}</section>`,
+ `<div class="row">${X.m==1?'<button class="tb pri" data-lm="2">이제 보기 없이 떠올리기</button>':`<button class="tb" data-lm="2">다시</button>${X.path?`<button class="tb pri" data-a="pq">${(X.rv?wkQ(X.it[X.i].n):X.it[X.i].n.q).length?'이어서 문제 풀기':'완료'}</button>`:`<button class="tb pri" data-a="lnext">${last?'마치기':'다음 항목'}</button>`}`}</div>`)}
+function lnext(){const X=LX;X.i++;X.m=X.m0||0;if(X.i<X.it.length)loadIt();if(X.step!=null){S.lr={step:S.step,i:X.i};save()}learn()}
+function learnEnd(){const X=LX,w=WK().length;main(`<div class="pn" style="text-align:center">${X.step!=null?head():'<h2>빈칸 외우기 끝</h2>'}<div class="seal">개념<small>완료</small></div><p style="font-size:18px">외운 핵심 빈칸 ${known()}/${CORE.length}</p><p class="s" style="margin-top:6px">${w?`아직 모르는 빈칸 ${w}개는 오답 화면에 모아 두었습니다`:'모르는 빈칸이 없습니다'}</p></div>`,X.step!=null?go1('next',ST[S.step+1]&&!isC(ST[S.step+1][0])?'문제로 점검하기':'다음 단계로'):go1('lend','돌아가기'));if(!X.fx){X.fx=1;snd('clear');confetti()}}
+const none=()=>main(`<div class="pn">${head()}<p style="margin-top:12px">틀린 문제와 모르는 빈칸이 없어서 볼 것이 없습니다.</p></div>`,go1('next','다음 단계로'));
+function pick(u){const L=uq(u),c=L.filter(core).length,H=L.filter(q=>q.f>=5).length;main(`<div class="pn">${head()}<p style="margin-top:12px">핵심은 ${UC.core}입니다. 빈출은 5회 이상 나온 지문입니다. 전부를 골라도 핵심부터 나옵니다.</p></div>`,`<div class="row"><button class="tb pri" data-s="core">핵심만 ${c}</button>${H?`<button class="tb" data-s="hot">빈출만 ${H}</button>`:''}<button class="tb" data-s="all">전부 ${L.length}</button></div>`)}
+const srcs=q=>`<button class="chip" data-r='{"k":"b","b":"${q.b}","n":${q.n}}'>${UC.nb}</button>${[...q.law.map(l=>[l,0]),...q.law2.map(l=>[l,1])].map(([l,x])=>`<button class="chip" style="color:var(--st)" data-r='{"k":"l","l":${l},"n":${q.n}}'>제${l}조${x?' (관련)':''}</button>`).join('')||(UC.law=='민법'?'':'<span class="s">판례·이론</span>')}${q.s2?`<button class="chip" data-r='{"k":"s","s":"${q.s2}"}'>2차 교재</button>`:''}`;
+const trap=n=>UC.trap.includes(n);
+const nmT=q=>q.nm?`<span class="tag" style="color:var(--st)">노무 ${q.nm}</span>`:'';
+const freq=q=>q.f>=5?`<span class="tag" style="color:var(--ng)">빈출 ${q.f}회</span>`+nmT(q):`<span class="tag s">${q.f?q.f+'회':UC.s2?'창작':'모의'}</span>`+nmT(q);
+function quiz(z){if(z.i>=z.q.length)return res(z);const q=by(z.q[z.i]),r=rec(q.n),a=open,g=a==q.a,w=W(q.n);
+ main(`<div class="pn"><div class="row">${freq(q)}${a&&trap(q.n)?'<span class="tag trap">함정</span>':''}${r[1]&&!a?`<span class="hot">${r[1]}번 틀림</span>`:''}<span class="sp"></span>${CB>1?`<span class="cb">${CB}연속</span>`:''}<span class="s">${z.i+1}/${z.q.length}</span></div><div class="stem" data-q="${q.n}">${stem(q.n)}</div>
+ ${a?`<div class="ans ${g?'':'bad'}"><b>${g?'맞았습니다':'틀렸습니다'} · 정답 ${q.a}</b>${exIm(q.n)}</div><div class="row" style="margin-top:12px">${srcs(q)}</div>${g?`<div class="row" style="margin-top:12px"><button class="chip" data-a="addw" aria-pressed="${!!w?.on}">${w?.on?'오답노트에 있음':'오답노트에 넣기'}</button></div>`:`<p class="s" style="margin-top:14px">오답노트에 넣었습니다</p>`}`:''}</div>`,
+ a?go1('nq','다음 문제'):`<div class="ox"><button data-o="O">O</button><button data-o="X">X</button></div>`)}
+function answer(v){const z=ad||S.sess,q=by(z.q[z.i]),r=[...rec(q.n)],g=v==q.a,w=W(q.n);open=v;g?r[0]++:r[1]++;r[2]=g?1:0;r[3]=Date.now();if(!g)r[4]=1;let gr=0;
+ if(!g){setW(q.n,{on:1,ok:0,sid:z.id,done:0});CB=0}else{CB++;if(w?.on&&w.sid!=z.id){const k=(w.ok||0)+1;gr=k>=2;setW(q.n,{ok:k,sid:z.id,on:gr?0:1,done:gr?1:0});if(gr)r[5]=0}}
+ S.q[q.n]=r;g?z.r++:z.w++;if(!g&&z.ws&&!z.ws.includes(q.n))z.ws.push(q.n);if(!g&&z.rep)z.q.push(q.n);keepQ();save();side();quiz(z);
+ if(!g){snd('ng');buzz(60)}else if(gr){snd('grad');buzz([20,40,20]);toast('오답 졸업!')}else if(CB%5==0){snd('combo');buzz([15,30,15]);toast(CB+'문제 연속 정답')}else{snd('ok',CB);buzz(15)}
+ if(innerWidth>=1100)ref({k:'b',b:q.b,n:q.n})}
+function res(z){const pt=z.node!=null||z.grp!=null;if(pt&&!z.fx){S.qz=null;S.lx=null;if(z.node!=null)markN(z.node,z.rv);else setN('g'+z.grp,{n:1})}
+ const one=z.ws?z.all-z.ws.length:z.r,all=z.ws?z.all:z.r+z.w,p=all?Math.round(one/all*100):0,k=pt?task(z.node):null;side();
+ main(`<div class="pn" style="text-align:center"><h2>${z.name||'골라 풀기'} 끝</h2><div class="seal">${p==100?'완벽':p>=80?'통과':'완료'}<small>${pt&&z.node!=null&&!z.rv?nS(z.node).n+'회독':p+'점'}</small></div><p style="font-size:18px">${all}문제 중 한 번에 맞힌 것 ${one}개</p><p class="s" style="margin-top:6px">${z.ws?.length?'틀린 문제는 몇 항목 뒤에 다시 나옵니다':'정복 '+got()+'/'+Q.length}</p></div>${k?nextCard(k,0):''}`,pt?`<div class="row"><button class="tb" data-a="adx">목차</button><button class="tb pri" data-a="run">다음 이어서</button></div>`:`<div class="row"><button class="tb pri" data-a="adx">돌아가기</button></div>`);
+ if(!z.fx){z.fx=1;NX=k;snd('stamp');setTimeout(()=>snd('clear'),180);buzz([30,60,30]);if(p>=80&&all>=3)confetti()}}
+let NX=null;
+const SUB=['노동법','민법','사회보험법','경영학'].map(t=>[t,CPLA.units.filter(u=>u.sub==t).map(u=>[u.id,u.title,u.count])]);
+function home(){const pr=id=>{if(id==UC.id)return S;try{return JSON.parse(localStorage.getItem('cpla1:'+id))}catch(e){return null}};
+ main(`<div><h2>과목</h2><p class="s">과목마다 진도와 오답이 따로 저장됩니다.</p></div>${SUB.map(([t,L])=>`<section class="pn"><h3>${t}</h3>${L.length?L.map(([id,n,c])=>{const s=pr(id),g=s?Object.keys(s.q||{}).filter(k=>s.q[k][2]&&!(s.mine||{})['w:'+k]?.on).length:0;return`<button class="nd un ${id==UC.id?'on':''}" data-un="${id}"><span class="g"><b>${n}</b><br><span class="s">${s&&g?`정복 ${g}/${c}`:`문제 ${c}개`}</span></span><span class="c">${s&&(g||Object.values(s.mine||{}).some(o=>o.k=='n'))?'이어서 하기':'시작하기'}</span></button>`}).join(''):'<p class="s" style="margin-top:6px">교재를 받으면 추가합니다.</p>'}</section>`).join('')}${CPLA.panel()}`)}
+/* ---- 학습 길: 목차 항목마다 빈칸 → 문제. 끝이 없고 회독 수가 쌓인다. S.mine 'n:항목' k:'n'{st,n,sq} st 1=빈칸까지 끝냄, n=회독, sq=마지막 순번 ---- */
+const PATH=N.filter(n=>n.id&&n.b.length),DUPB=(()=>{const s=new Set(),d=new Set();for(const n of PATH){if(n.b.every(b=>s.has(b)))d.add(n.id);n.b.forEach(b=>s.add(b))}return d})();
+const nS=id=>{const o=S.mine['n:'+id];return o&&!o.del?o:{st:0,n:0,sq:0}},setN=(id,p)=>{S.mine['n:'+id]={st:0,n:0,sq:0,...(S.mine['n:'+id]||{}),...p,k:'n',ts:Date.now()};save()},SQ=()=>Math.max(0,...mine('n').map(o=>o.sq||0));
+const wkB=n=>n.b.flatMap(b=>BL[b]).filter(x=>weak(x[0])),wkQ=n=>n.q.filter(q=>W(q)?.on),bdN=n=>wkB(n).length+wkQ(n).length;
+const GR=N.filter(n=>n.lv==1).map(g=>({g,L:kids(g.i).filter(n=>n.b.length)})).filter(x=>x.L.length);
+function task(skip){const o=S.lx,on=o&&PATH.find(n=>n.id==o.path);if(on&&!skip&&o.m!=null&&nS(on.id).st!=1&&(o.rv?wkB(on).length:1)&&(o.m||nS(on.id).n==0))return{t:o.rv?'r':'c',n:on,go:1};const z=S.qz;if(z&&!skip&&z.grp!=null){const g=GR.find(x=>x.g.i==z.grp);if(g)return{t:'x',g,go:1}}if(z&&!skip&&z.node&&ND[z.node]&&z.i>0)return{t:z.rv?'r':'q',n:ND[z.node],go:1,z:1};const P1=PATH.filter(n=>n.id!=skip),sq=SQ();let n=PATH.find(n=>nS(n.id).st==1&&n.q.length);if(n)return{t:'q',n};
+ n=P1.filter(n=>nS(n.id).n&&sq-nS(n.id).sq>=3&&bdN(n)).sort((a,b)=>nS(a.id).sq-nS(b.id).sq)[0];if(n)return{t:'r',n};
+ const g=GR.find(x=>x.L.length>2&&x.L.every(n=>nS(n.id).n)&&!nS('g'+x.g.i).n);if(g)return{t:'x',g};
+ n=PATH.find(n=>!nS(n.id).n);if(n)return{t:'c',n};
+ n=P1.filter(bdN).sort((a,b)=>nS(a.id).sq-nS(b.id).sq)[0];if(n&&sq-nS(n.id).sq>=2)return{t:'r',n};
+ n=[...PATH].sort((a,b)=>nS(a.id).n-nS(b.id).n||a.i-b.i)[0];return{t:'c',n}}
+const tName=k=>k.t=='x'?k.g.g.t+' 섞어 풀기':(th(k.n)+' '+k.n.t).trim(),tWhy=k=>k.go?(k.z||k.t=='x'?`하던 문제부터 이어집니다 (${Math.min(S.qz.i,S.qz.q.length)}/${S.qz.q.length})`:S.lx.m?`하던 ${['','고르기','떠올리기'][S.lx.m]}부터 이어집니다 (남은 칸 ${new Set(S.lx.q).size})`:'읽던 데서 이어집니다'):k.t=='q'?'빈칸은 끝냈습니다. 이어서 문제로 점검합니다':k.t=='r'?`틀렸던 곳 ${bdN(k.n)}개가 남아서 다시 봅니다`:k.t=='x'?'이 부분을 다 돌아서 문제를 섞어 풉니다':nS(k.n.id).n?`${nS(k.n.id).n+1}회독입니다. 읽기 없이 바로 떠올립니다`:'새로 배울 차례입니다. 읽기, 빈칸, 문제 순서로 이어집니다',tBtn=k=>k.go?'이어서 하기':({q:'문제 풀기',r:'다시 보기',x:'섞어 풀기'})[k.t]||(nS(k.n.id).n?'떠올리기 시작':'시작하기');
+function run(k){if((k.t=='c'||k.t=='r')&&k.n&&!DUPB.has(k.n.id)){const o=lxFor(k.n.id,k.t=='r');if(o)setTimeout(()=>{if(LX&&LX.path==k.n.id){backL(o);learn()}})}ref(null);rdStop();DK=null;ED=null;open=null;SD=false;if(k.t=='x'&&S.qz&&S.qz.grp==k.g.g.i){ad=clone(S.qz);V={k:'step'};return draw()}if(k.t=='x'){const q=shuf(k.g.L.flatMap(n=>n.q).filter((q,i,A)=>A.indexOf(q)==i&&core(by(q)))).slice(0,20);ad={q,i:0,r:0,w:0,id:Date.now(),name:tName(k),grp:k.g.g.i,all:q.length,ws:[],rep:1};V={k:'step'};return draw()}
+ const n=k.n;if(k.z)return quizN(n,k.t=='r');if(k.t=='q'||(k.t=='c'&&DUPB.has(n.id)))return quizN(n);
+ if(k.t=='r'){const w=new Set(wkB(n).map(x=>x[0]));if(!w.size)return quizN(n,1);learnStart([{n,b:n.b.filter(b=>BL[b].some(x=>w.has(x[0])))}],{path:n.id,rv:1,only:w,lv:2,m:2,m0:2})}
+ else{const o=nS(n.id);learnStart([{n,b:n.b}],{path:n.id,lv:o.n?2:1,m:o.n?2:0,m0:o.n?2:0})}V={k:'lx'};draw()}
+const keepQ=()=>{const z=ad;if(!z||(z.node==null&&z.grp==null))return;S.qz={...z,i:open?z.i+1:z.i,fx:0}};
+function quizN(n,rv){if(S.lx&&S.lx.path==n.id)S.lx=null;const z0=S.qz;if(z0&&z0.node==n.id&&!!z0.rv==!!rv&&z0.i>0){LX=null;ad=clone(z0);open=null;V={k:'step'};return draw()}const o=nS(n.id),wt=q=>(rec(q)[1]?200:0)+(core(by(q))?100:0)+by(q).f;let L=rv?wkQ(n):n.q;if(!rv){if(!o.n){const c=L.filter(q=>core(by(q)));if(c.length)L=c;if(o.st==1){const r=L.filter(q=>!(rec(q)[2]&&S.q[q]&&rec(q)[3]>o.ts));if(r.length)L=r}}else{const r=L.filter(q=>W(q)?.on||!S.q[q]);L=r.length?r:L.filter(q=>core(by(q)));if(!L.length)L=n.q}}
+ LX=null;if(!L.length)return finN(n,rv);L=[...L].sort((x,y)=>wt(y)-wt(x));ad={q:L,i:0,r:0,w:0,id:Date.now(),name:(th(n)+' '+n.t).trim(),node:n.id,rv,all:L.length,ws:[],rep:1};open=null;V={k:'step'};draw()}
+const markN=(id,rv)=>{const o=nS(id);setN(id,{st:rv?o.st:0,n:o.n+(rv?0:1),sq:SQ()+1})};
+function finN(n,rv){S.lx=null;S.qz=null;markN(n.id,rv);ad=null;LX=null;V={k:'step'};snd('stamp');toast(rv?'다시 보기 끝':'이 항목 '+nS(n.id).n+'회독');draw()}
+const nextCard=(k,b=1)=>`<section class="pn nx"><p class="s">${b?'지금 할 것':'다음'}</p><h2>${tName(k)}${k.n?.hot?' <span class="hot">빈출</span>':''}</h2><p class="s" style="margin-top:4px">${tWhy(k)}</p>${b?`<button class="tb pri" data-a="run" style="width:100%;margin-top:12px;min-height:52px;font-size:17px">${tBtn(k)}</button>`:''}</section>`;
+const OG={};
+const ring=n=>{const o=nS(n.id);return`<span class="rg ${o.n?'d':o.st?'h':''}">${o.n||''}</span>`};
+function map(keep){const k=task(),ci=k.n?up(k.n.i,1).i:k.g.g.i,d1=PATH.filter(n=>nS(n.id).n).length,mn=Math.min(...PATH.map(n=>nS(n.id).n));
+ const sub=SUB.find(s=>s[1].some(u=>u[0]==UC.id)),oth=sub[1].filter(u=>u[0]!=UC.id);
+ main(`<div><p class="s">${sub[0]} · ${sub[1].find(u=>u[0]==UC.id)[1]}</p></div>${nextCard(k)}
+ <div class="lab" style="margin-top:18px"><b style="font-size:17px">목차</b><span class="sp"></span>${mn+1}회독 ${PATH.filter(n=>nS(n.id).n>mn).length}/${PATH.length}</div><div class="lb"><b style="width:${PATH.filter(n=>nS(n.id).n>mn).length/PATH.length*100}%"></b></div>
+ ${GR.map(({g,L})=>{const op=OG[g.i]??g.i==ci,b=L.reduce((s,n)=>s+bdN(n),0);return`<section class="pn gp"><button class="gh" data-og="${g.i}" aria-expanded="${op}"><b>${g.t}</b><span class="sp"></span>${b?`<span class="hot">틀린 곳 ${b}</span>`:''}<span class="s">${L.filter(n=>nS(n.id).n).length}/${L.length}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${op?'m7 14 5-5 5 5':'m7 10 5 5 5-5'}"/></svg></button>${op?(()=>{let h='';for(let i=g.i+1;i<N.length&&N[i].lv>1;i++){const n=N[i];if(!n.id){h+=`<p class="lc">${n.t}</p>`;continue}const w=bdN(n),o=nS(n.id);h+=`<button class="nd mp ${k.n==n?'now':''}" data-n="${n.i}">${n.b.length?ring(n):'<span class="rg x"></span>'}<span class="g">${n.t}${n.hot?' <span class="hot">빈출</span>':''}<br><span class="s">${!n.b.length?'2차 판례 (읽기만)':o.st?'빈칸까지 함 · 문제 남음':(n.q.length?`문제 ${n.q.length}개`:'문제 없음')+(o.n?` · ${o.n}회독`:'')}</span></span>${k.n==n?'<span class="tag" style="color:var(--acc)">지금</span>':w?`<span class="hot">${w}</span>`:''}</button>`}return h+`<div class="row" style="margin-top:8px"><button class="chip" data-n="${g.i}">전체 이어 보기·듣기</button></div>`})():''}</section>`}).join('')}
+ ${oth.length?`<div class="lab" style="margin-top:18px"><b>이어지는 단원</b></div><section class="pn">${oth.map(u=>`<button class="nd un" data-un="${u[0]}"><span class="g"><b>${u[1]}</b></span><span class="c">열기</span></button>`).join('')}</section>`:''}
+ <details><summary>아직 안 들어간 단원</summary>${[...T2,...REST].map(([t,L])=>`<details><summary>${t}</summary>${L.filter(x=>!/들어감/.test(x)).map(x=>`<div class="t0"><span>${x}</span></div>`).join('')}</details>`).join('')}</details>`,'',keep);
+ if(!keep&&d1>2){const e=$('.mp.now');if(e){const r=$('#m').getBoundingClientRect(),q=e.getBoundingClientRect();if(q.bottom>r.bottom)0}}}
+/* ---- 오답노트 ---- */
+const wHead=(on,dn,wb,tr)=>`<div><h2>오답노트</h2><p class="s">틀리면 자동으로 들어오고, 다른 때에 두 번 맞히면 졸업합니다.</p><label class="rng"><span>범위</span><select id="wr"><option value="">전체</option>${N.map((n,i)=>`<option value="${i}" ${String(P.wr)===String(i)?'selected':''}>${'\u3000'.repeat(n.lv-1)}${n.t}</option>`).join('')}</select></label><div class="wseg" style="margin-top:10px">${seg('wf',[['on','오답 '+on.length],['b','빈칸 '+wb.length],['tr','함정 '+tr.length],['done','졸업 '+dn.length]])}</div></div>`;
+const inR=n=>P.wr==null||P.wr===''||!N[P.wr]||kids(+P.wr).includes(n),inB=b=>P.wr==null||P.wr===''||!N[P.wr]||kids(+P.wr).some(n=>n.b.includes(b.b));
+function wrong(keep){const all=Q.filter(q=>inR(NQ[q.n])&&W(q.n)&&(W(q.n).on||W(q.n).done)),on=all.filter(q=>W(q.n).on),dn=all.filter(q=>!W(q.n).on);const wb=WK().filter(inB),tr=Q.filter(q=>trap(q.n)&&inR(NQ[q.n]));if(P.wf=='b')return main(wHead(on,dn,wb,tr)+(wb.length?items(N.filter(n=>n.b.some(b=>wb.some(x=>x.b==b)))).map(x=>{const bs=x.b.filter(b=>wb.some(y=>y.b==b));return bs.length?`<section class="pn"><h3>${th(x.n)} ${x.n.t}</h3>${bs.map(b=>im(RG[b].filter(([p,i])=>wb.some(y=>y.b==b&&y.f.some(f=>f[0]==p&&f[1]==i))).map(([p,i])=>para(p,i,{cov:wb.filter(y=>y.b==b),st:id=>OPN.has(id)?'op':''})).join(''))).join('')}</section>`:''}).join(''):'<div class="pn"><p>모르는 빈칸이 없습니다. 빈칸학습에서 틀리거나 몰랐던 칸이 여기에 모입니다.</p></div>'),wb.length?`<button class="tb pri" style="width:100%" data-a="lwk">${wb.length}칸 다시 외우기</button>`:'',keep);
+ let L=P.wf=='done'?dn:P.wf=='tr'?tr:on;
+ L=L.slice().sort((a,b)=>P.ws=='many'?rec(b.n)[1]-rec(a.n)[1]:P.ws=='new'?rec(b.n)[3]-rec(a.n)[3]:NQ[a.n].i-NQ[b.n].i||a.n-b.n);let last='';
+ main(wHead(on,dn,wb,tr)+`<div>${P.wf=='tr'?'<p class="s" style="margin-top:8px">교재에 함정 표시가 있는 문제입니다.</p>':''}<div style="margin-top:8px">${seg('ws',[['toc','목차순'],['many','많이 틀린 순'],['new','최근 순']])}</div></div>
+ ${L.length?L.map(q=>{const w=W(q.n)||{on:0,no:1},o=WO==q.n,t=th(NQ[q.n])+' '+NQ[q.n].t,hd=P.ws=='toc'&&t!=last?`<p class="s" style="margin-top:18px;font-weight:600">${last=t}</p>`:'';return`${hd}<div class="pn wq ${w.on?'':'dn'}" style="margin-top:8px"><div class="row">${freq(q)}${rec(q.n)[1]?`<span class="hot">${rec(q.n)[1]}번 틀림</span>`:''}<span class="sp"></span><span class="s">${w.no?'':w.on?`졸업까지 <span class="dots">${'●'.repeat(w.ok||0)}${'○'.repeat(2-(w.ok||0))}</span>`:'졸업'}</span></div><button class="t" data-wo="${q.n}" aria-expanded="${o}">${stem(q.n)}</button>
+ ${w.memo&&!o?`<p class="s">메모: ${esc(w.memo)}</p>`:''}${o?`<div class="ans"><b>정답 ${q.a}</b>${exIm(q.n)}</div><div class="row" style="margin-top:10px">${srcs(q)}</div><p class="s" style="margin:14px 0 4px">내 메모</p><textarea id="memo${q.n}" data-m="${q.n}" aria-label="내 메모" placeholder="예: 과반노조면 조합장 동의로 충분">${esc(w.memo||'')}</textarea><div class="row" style="margin-top:8px"><button class="chip" data-ad="${q.n}">이 문제 풀기</button>${w.on?`<button class="chip" data-wx="${q.n}">오답노트에서 빼기</button>`:`<button class="chip" data-wb="${q.n}">오답노트에 넣기</button>`}</div>`:'<span class="s">누르면 정답이 보입니다</span>'}</div>`}).join(''):`<div class="pn"><p>${P.wf=='done'?'아직 졸업한 문제가 없습니다.':'남은 오답이 없습니다. OX에서 틀리면 여기에 자동으로 쌓입니다.'}</p></div>`}`,
+ P.wf!='done'&&L.length?`<div class="row"><button class="tb pri" data-ad="${L.map(q=>q.n)}" data-nm="${P.wf=='tr'?'함정':'오답'} 풀기">${P.wf=='tr'?'함정':'오답'} ${L.length}문제 다시 풀기</button></div>`:'',keep)}
+/* ---- 조문 ---- */
+function lawH(l,n){const L=LT[l];return`<div class="lw">${im(LR[l].map(([pg,i,u],k)=>{const x=L.l[k]||[],a=x[2]||[],b=x[3]=='rest'?Q.filter(q=>q.law2.includes(''+l)&&!a.includes(q.n)).map(q=>q.n):x[3]||[],hit=n&&(a.includes(n)||b.includes(n));
+ return para(pg,i,{hl:hit,cov:P.lm&&!n?u.map((f,j)=>({id:`l:${l}:${k}:${j}`,t:'u',f})):[]})+(!n&&(a.length||b.length)?`<div class="row q">${a.length?`<button class="chip" data-ad="${a}" data-nm="제${l}조">기출 ${a.length}문제</button>`:''}${b.length?`<button class="chip" data-ad="${b}" data-nm="제${l}조">관련 ${b.length}문제</button>`:''}</div>`:'')}).join(''))}
+ ${(L.v||[]).map(([m,t])=>`<div class="vio"><b class="sp">${t}</b><button class="chip" data-r='{"k":"l","l":${m}}'>제${m}조</button></div>`).join('')}</div>`}
+function law(){const l=V.l;if(!l){let a='',c='';main(`<div><h2>조문</h2><p class="s">목차 순서대로 놓았습니다. 같은 조문도 쓰이는 자리마다 나옵니다.</p></div><div class="pn" style="padding-top:4px">${LN.map(([id,x,t])=>{const n=ND[id],A=up(n.i,1).t,C=up(n.i,2).t;let h='';if(A!=a){h+=`<div class="th">${a=A}</div>`;c=''}if(C!=c)h+=`<p class="lc">${c=C}</p>`;return h+`<button class="nd" data-l="${x}" data-f="${id}"><span class="g"><b>제${x}조</b> ${LT[x].t}<br><span class="s">${t}</span></span></button>`}).join('')}</div>`);return}
+ const i=LO.indexOf(l),at=LN.filter(x=>x[1]==l);main(`<div class="lt"><button class="chip" data-v2="l">목차로</button>${LO.map(x=>`<button class="chip" data-l="${x}" aria-pressed="${x==l}">제${x}조</button>`).join('')}</div><div class="row">${UC.s2?"":"<!--"}<button class="chip" data-a="lm" aria-pressed="${P.lm}">${P.lm?'밑줄 다시 보이기':'밑줄 가리고 외우기'}</button>${UC.s2?'':'-->'}<button class="chip" data-r='{"k":"p","p":"${LAW[l][1][0][0]}"}'>쪽 전체</button></div><div class="pn">${lawH(l)}</div><div class="pn"><p class="s">이 조문이 나오는 목차</p>${at.map(([id,,t])=>`<button class="nd" data-n="${ND[id].i}"><span class="g">${th(ND[id])} ${ND[id].t}<br><span class="s">${t}</span></span></button>`).join('')}</div>${UC.s2?'<p class="s" style="margin-top:10px">초록 밑줄은 기출에서 O와 X를 가른 부분입니다(교재 표시).</p>':''}`,`<div class="row"><button class="tb" data-l="${LO[i-1]}" ${i?'':'disabled'}>앞 조문</button><button class="tb" data-l="${LO[i+1]}" ${i<LO.length-1?'':'disabled'}>다음 조문</button></div>`);$('.lt [aria-pressed=true]')?.scrollIntoView({block:'nearest',inline:'center'})}
+function go(i){const up=i>S.step;S.step=i;S.sess=null;S.lr=null;LX=null;open=null;ad=null;V={k:'step'};SD=false;P.mask=true;ref(null);save();if(up)snd('ok',3);draw()}
+
+/* ---- 두문자 퀴즈 ---- */
+function start(L,one){if(!L.length)return toast(P.range=='chk'?'체크한 두문자가 없습니다':'두문자가 없습니다');DK={q:L.slice(),all:L.slice(),n:L.length,f:{},one};SD=false;card();ref(null);draw()}
+const card=()=>{DK.show=P.dir=='B';DK.op=new Set()};
+function deck(){const K=DK,x='<button class="tb" data-a="dx">끝내기</button>';if(!K.q.length){const w=K.all.filter(d=>K.f[d.id]!='ok');main(`<div class="pn" style="text-align:center"><h2>두문자 퀴즈 끝</h2><div class="seal">${w.length?'완료':'완벽'}<small>${K.all.length-w.length}/${K.all.length}</small></div><p>${w.length?`처음에 바로 못 맞힌 두문자 ${w.length}개`:'모두 처음에 맞혔습니다'}</p></div>`,`<div class="row">${x}${w.length?'<button class="tb pri" data-a="dw">틀린 것만 다시</button>':''}</div>`);if(!K.fx){K.fx=1;snd('stamp');setTimeout(()=>snd('clear'),180);if(!w.length)confetti()}return}
+ const d=K.q[0];main(`<div class="pn qc"><div class="row">${seg('dir',[['A','주제→두문자'],['B','두문자→내용']])}<span class="sp"></span><span class="s">${K.one?'':`${K.q.length}장 남음`}</span></div><p class="s" style="margin-top:12px">${P.dir=='A'?'무엇의 두문자인지 보고 글자를 떠올리세요':'각 글자가 무엇인지 떠올려 보세요'} · ${d.L.length}글자</p><p class="cue">${esc(d.cue)}</p>
+ ${d.L.map((l,i)=>`<div class="dmr"><span class="i">${i+1}</span><button class="dml" data-a="ds" aria-label="글자 보기">${K.show?esc(l.c||'□'):'?'}</button>${K.op.has(i)?`<div>${ansH(l)}</div>`:`<button class="hidebar" data-k="${i}" ${K.show?'':'disabled'}>${K.show?'떠올린 뒤 눌러서 확인':''}</button>`}</div>`).join('')}<div class="row" style="margin-top:14px"><button class="chip" data-a="da">모두 펼치기</button>${d.own?'':`<button class="chip" data-r='{"k":"d","d":"${d.id}"}'>교재 그림</button>`}<button class="chip" data-a="dx">끝내기</button></div></div>`,K.show?'<div class="jr"><button class="tb o" data-v="ok">다 맞힘</button><button class="tb" data-v="half">헷갈림</button><button class="tb x" data-v="ng">모름</button></div>':'<div class="row"><button class="tb pri" data-a="ds">글자 보기</button></div>',1)}
+function grade(v){const K=DK,d=K.q.shift();if(!(d.id in K.f))K.f[d.id]=v;if(v!='ok')K.q.splice(Math.min(2,K.q.length),0,d);if(v=='ok'){CB++;snd('ok',CB)}else{CB=0;snd('ng')}if(K.one&&v=='ok'){DK=null;SD=mob();return draw()}card();draw()}
+
+/* ---- 글자 눌러 빈칸·두문자 만들기 ---- */
+function edit(k,i){LX=null;if(i!=null)V={k:'n',i};ED={k,L:[]};DK=null;ad=null;SD=false;const n=V.k=='n'?kids(V.i):0;if(!n||(n.length&&!n.some(x=>x.b.length)))V={k:'n',i:0};ref(null);draw(true)}
+function done(){const E=ED;ED=null;P.mask=true;if(E.k=='b'&&!+P.lv)P.lv=1;if(E.k=='d'&&E.L.length>1){const id='d'+Date.now().toString(36),b=E.L[0].id.split(':')[0],n=N.find(n=>n.b.includes(b));S.mine[id]={k:'d',nd:n?n.id:'n1',cue:n?n.t:UC.name,o:n?n.i:0,L:E.L.map(l=>({c:l.c,a:l.a})),ts:Date.now()};save();T='dm';SD=mob();OP.add(id);snd('grad');toast('내 두문자 '+E.L.length+'글자를 만들었습니다');draw(true);return $('#tree').scrollTop=0}if(E.k=='d'&&E.L.length)toast('두 글자 이상이어야 합니다');draw(true)}
+const upd=(id,f)=>{const o=clone(S.mine[id]);f(o);o.ts=Date.now();S.mine[id]=o;save()};
+
+const ACT={lsee:()=>{const c=curB();LX.see=1;LX.op.add(c.id);snd('pop');learn(true)},lnext:()=>lnext(),lskip:()=>lnext(),lend:()=>{const v=LX.back||{k:'step'};LX=null;V=v;draw()},lrn:()=>{const K=V.k=='n'?kids(V.i).filter(n=>n.b.length):[];if(K.length==1)return run({t:'c',n:K[0]});const L=V.k=='n'?kids(V.i):[],L2=P.hot&&L.some(n=>n.hot)?L.filter(n=>n.hot):L;learnStart(items(L2),{back:V});V={k:'lx'};draw()},lwk:()=>{const w=new Set(WK().filter(inB).map(b=>b.id)),B2=new Set(WK().filter(inB).map(b=>b.b)),L=N.filter(n=>n.b.some(b=>B2.has(b)));learnStart(items(L).map(x=>({...x,b:x.b.filter(b=>BL[b].some(y=>w.has(y[0])))})).filter(x=>x.b.length),{back:{k:'w'},m:2,m0:2,lv:2,only:w});V={k:'lx'};draw()}};
+const fz=()=>{const s=document.documentElement.style;s.setProperty('--z',P.z||1);s.setProperty('--pz',P.pz||1)};
+document.addEventListener('click',e=>{const t=e.target;
+ if(ED){const w=t.closest('[data-w]'),c=t.closest('[data-ch]');if(w){const id=w.dataset.w,q=id.slice(3).split(':'),on=mine('x').filter(x=>x.id[2]=='@').filter(x=>{const m=x.id.slice(3).split(':');return m[0]==q[0]&&Math.abs(m[1]-q[1])<14&&Math.abs(m[2]-q[2])<14}).map(x=>x.id);if(on.length)on.forEach(i=>S.mine[i]={k:'x',del:1,ts:Date.now()});else S.mine[id]={k:'x',ts:Date.now()};save();snd('pop');return w.classList.toggle('me')}
+  if(c){const id=c.dataset.ch,[b,i]=id.split(':');if(ED.L.some(l=>l.id==id))ED.L=ED.L.filter(l=>l.id!=id);else ED.L.push({id,c:c.textContent,a:plain(NT[b][i][2]).replace(/\s*\[(빈출|함정)\]/g,'')});snd('pop');return draw(true)}}
+ if(t.id=='veil')return ref(null);const h=t.closest('[data-h]');if(h){const L=dms();return start(L.slice(L.findIndex(d=>d.id==h.dataset.h)))}
+ const b=t.closest('button');if(!b){const g=t.closest('[data-rp]');if(g&&RD.on&&!ED){const k=RD.L.findIndex(l=>l.id==g.dataset.rp);if(k>=0)rdGo(RD.L,k)}return}const d=b.dataset;
+ if(b.classList.contains('bk')){b.classList.toggle('o');return snd(b.classList.contains('o')?'pop':'hide')}
+ if(d.bl){if(V.k=='lx'||(V.k=='step'&&LX)){const X=LX;if(!X||!X.m||X.pk!=null||!X.q.includes(d.bl)||X.op.has(d.bl))return;if(X.see){const c=curB();judge(c,true);X.q.shift();X.see=0}const k=X.q.indexOf(d.bl);X.q=[...X.q.slice(k),...X.q.slice(0,k)];X.op4=null;if(X.m==2)return ACT.lsee();snd('tap');return learn(true)}const on=OPN.has(d.bl);on?OPN.delete(d.bl):OPN.add(d.bl);document.querySelectorAll(`[data-bl="${CSS.escape(d.bl)}"]`).forEach(e=>e.classList.toggle('op',!on));return snd(on?'hide':'pop')}
+ if(d.pk!=null)return pickOp(d.pk);if(d.lk!=null){const c=curB(),k=d.lk=='1';judge(c,k);return adv(c,k)}if(d.lm!=null){snd('tap');LX.m=+d.lm;loadIt();keepL();return learn()}
+ if(b.id=='fz'&&+P.pv&&$('.pv')){P.pz=[1,1.4,1.8,2.3][([1,1.4,1.8,2.3].indexOf(P.pz)+1)%4];P.pzs=1;ui();fz();return snd('tap')}if(b.id=='fz'){const Z=[.9,1,1.15,1.3];P.z=Z[(Z.indexOf(P.z)+1)%4];ui();fz();return snd('tap')}if(b.id=='so'){P.snd=!P.snd;ui();nav();return snd('ok',3)}if(d.o)return open||answer(d.o);if(d.v)return grade(d.v);if(d.k!=null){DK.op.add(+d.k);snd('pop');return draw()}
+ if(d.a!='next'&&!d.ra&&d.rd==null)snd('tap');
+ if(d.mk!=null)return edit('d',+d.mk);if(d.od){T='dm';SD=mob();OP.add(d.od);ref(null);draw();return document.querySelector(`[data-d="${d.od}"]`)?.scrollIntoView({block:'center'})}
+ if(b.id=='xb')return ref(null);if(b.id=='zb')return $('#ref .zoom').classList.toggle('big');
+ if(d.rd!=null)return rdStart(d.rd.split(','));if(d.ra)return rdAct(d.ra);
+ if(d.un){if(d.un==UC.id){V={k:'step'};SD=false;return draw()}save();try{localStorage.setItem('cpla1:cur',d.un);sessionStorage.setItem('cpla1:go','1')}catch(e){}return location.reload()}
+ if(d.og!=null){const e=b.getAttribute('aria-expanded')=='true';OG[d.og]=!e;return draw(true)}
+ if(d.v2){const k=d.v2;ref(null);if(V.k=='lx')LX=null;if(ED){ED=null}open=null;ad=null;DK=null;if(k=='toc'||k=='dm'){T=k;SD=true}else{SD=false;V={k}}draw();if(SD)$('#tree').scrollTop=0;return}
+ if(d.t){T=d.t;side();return $('#tree').scrollTop=0}if(d.r)return ref(JSON.parse(d.r));if(d.l){V={k:'l',l:+d.l};return draw()}
+ if(d.n!=null){if(V.k=='lx')LX=null;OPN.clear();V={k:'n',i:+d.n};ad=null;DK=null;ED=null;open=null;SD=false;ref(null);return draw()}
+ if(d.j!=null)return +d.j==S.step?(V={k:'step'},draw()):go(+d.j);
+ if(d.ad){ad={q:shuf(d.ad.split(',').map(Number)),i:0,r:0,w:0,id:Date.now(),name:d.nm};DK=null;ED=null;open=null;SD=false;ref(null);return draw()}
+ if(d.p){const[k,v]=d.p.split(':');P[k]=v=='t'?!P[k]:v;ui();if(k=='lv'){OPN.clear();return draw()}if(k=='hot')return draw();if(k=='pv'){try{localStorage.setItem('cpla1:pv',v)}catch(e){}fz();return draw(true)}if(k=='dir'&&DK)card();if(k=='wf')OPN.clear();return DK||V.k=='w'?draw():side()}
+ if(d.wo){WO=WO==d.wo?null:+d.wo;return draw(true)}if(d.wx){setW(+d.wx,{on:0,done:0});const r=[...rec(d.wx)];r[5]=0;r[3]=Date.now();S.q[d.wx]=r;save();toast('오답노트에서 뺐습니다');return draw(true)}if(d.wb){setW(+d.wb,{on:1,done:0,ok:0});save();return draw(true)}
+ if(d.d){OP.has(d.d)?OP.delete(d.d):OP.add(d.d);return side()}if(d.one)return start([dms().find(x=>x.id==d.one)],1);if(d.del){if(d.y){S.mine[d.del]={k:'d',del:1,ts:Date.now()};save();return side()}d.y=1;return b.textContent='한 번 더 누르면 지움'}
+ if(d.s){const L=uq(ST[S.step][1]),w=q=>(rec(q.n)[1]?200:0)+(core(q)?100:0)+q.f,l=(d.s=='core'?L.filter(core):d.s=='hot'?L.filter(q=>q.f>=5):L).sort((x,y)=>w(y)-w(x));S.sess={step:S.step,q:l.map(q=>q.n),i:0,r:0,w:0,all:l.length,id:Date.now()};save();return draw()}
+ const f={...ACT,run:()=>{const k=ad&&NX||task();NX=null;ad=null;run(k)},pq:()=>{const X=LX,n=X.it[X.i].n;if(!X.rv&&nS(n.id).st!=1)setN(n.id,{st:1});quizN(n,X.rv)},mask:()=>{P.mask=!P.mask;draw(true)},both:()=>{P.both=!P.both;ui();draw(true)},img:()=>{P.img=!P.img;ui();draw(true)},lm:()=>{P.lm=!P.lm;ui();draw()},mkb:()=>edit('b'),mkd:()=>edit('d'),edu:()=>{ED.L.pop();draw(true)},edx:done,nq,adx:()=>{ad=null;open=null;ref(null);draw()},
+ addw:()=>{const z=ad||S.sess,k=z.q[z.i],on=W(k)?.on;setW(k,on?{on:0}:{on:1,ok:0,done:0,sid:z.id});const r=[...rec(k)];r[5]=on?0:1;r[3]=Date.now();S.q[k]=r;save();side();quiz(z)},
+ round:()=>{for(const k in S.q){S.q[k]=[...S.q[k]];S.q[k][4]=0;S.q[k][3]=Date.now()}S.round++;go(0)},dq:()=>{if(P.order=='here')return toast('시작할 두문자 옆 「여기서」를 누르세요');let L=dms();if(P.range=='chk')L=L.filter(x=>P.chk.includes(x.id));start(P.order=='rand'?shuf(L):L)},ds:()=>{DK.show=true;draw()},da:()=>{DK.show=true;DK.q[0].L.forEach((_,i)=>DK.op.add(i));draw()},dx:()=>{DK=null;T='dm';SD=mob();draw()},dw:()=>start(DK.all.filter(x=>DK.f[x.id]!='ok')),
+ cue:()=>{const p=b.closest('.dmx');if(p.querySelector('.cq'))return;const i=document.createElement('input');i.className='cq tb';i.id='cueIn';i.value=S.mine[d.id].cue;i.setAttribute('aria-label','주제');i.onchange=()=>{const v=i.value.trim();if(v){upd(d.id,o=>o.cue=v);side()}};p.append(i);i.focus()}}[d.a];f&&f()});
+document.addEventListener('change',e=>{const d=e.target.dataset;if(e.target.id=='wr'){P.wr=e.target.value;ui();OPN.clear();return draw()}if(d.g){const I=dms().filter(x=>x.g==d.g).map(x=>x.id);P.chk=P.chk.filter(x=>!I.includes(x));if(e.target.checked)P.chk.push(...I);P.range=P.chk.length?'chk':'all';ui();side()}if(d.e){const[id,i]=d.e.split(':');upd(id,o=>o.L[i].c=e.target.value.trim());side()}});
+document.addEventListener('input',e=>{const n=e.target.dataset.m;if(n){setW(+n,{memo:e.target.value.slice(0,500)});save()}});
+function nq(){$('#toast').hidden=true;(ad||S.sess).i++;open=null;ref(null);if(!ad)save();draw()}
+document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName))return;if(e.key=='Escape')return ref(null);if(e.ctrlKey||e.metaKey||DK||!(ad||V.k=='step'))return;const z=ad;if(!z||!z.q||z.i>=z.q.length||!$('.stem'))return;const v={o:'O',x:'X','ㅐ':'O','ㅌ':'X'}[e.key.toLowerCase()];if(v&&!open)answer(v);else if(e.key=='Enter'&&open){e.preventDefault();nq()}});
+let lw=mob();addEventListener('resize',()=>{if(lw!=mob()){lw=mob();side()}});
+if(!mine('n').length){let k=0;for(const n of PATH)if(n.q.length&&n.q.every(q=>S.q[q]))S.mine['n:'+n.id]={k:'n',st:0,n:1,sq:++k,ts:1}}
+window.toastX=toast;window.redrawX=()=>{if(V.k=='home')draw(true)};
+fz();draw();
+}
