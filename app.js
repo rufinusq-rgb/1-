@@ -57,7 +57,7 @@ function blanksOf(b,lv){if(!lv)return[];if(lv==3)return RG[b].filter(([p,i])=>TI
 /* 문단 하나. cov=[{id,t,f}] 덮을 빈칸, st(id)=덮개 모양 */
 function para(pg,i,o={}){const P=TI[pg][i],by={};(o.cov||[]).forEach(b=>b.f.forEach((f,k)=>{if(f[0]!=pg||f[1]!=i)return;const w=P.w[f[2]],n=b.f[k+1],p=b.f[k-1],J=q=>q&&q[0]==pg&&q[1]==i&&P.w[q[2]][1]==w[1];let l=f[3]-w[0]-2,r=f[4]-w[0]+2;if(J(p)&&p[2]==f[2]-1)l=0;if(J(n)&&n[2]==f[2]+1)r=w[2];l=Math.max(0,l);r=Math.min(w[2],r);(by[f[2]]=by[f[2]]||[]).push([b,l/w[2]*100,(r-l)/w[2]*100])}));
  const ind=P.k=='t'?Math.min(18,Math.max(0,P.x-10)*.28):P.k=='h'?0:Math.min(26,Math.max(0,P.x-(UC.ind??(UC.s2?69:12)))*.3),z=P.z||((UC.s2||UC.ind)&&P.k?1.13:1);
- return`<p data-rp="${pg}:${i}" class="pg ${P.k?'c'+P.k:''} ${o.hl?'hl':''}" style="--i:url(u/${UC.id}/p/h${pg}.${XT});--f:${z};padding-left:calc(${ind+(P.k=='t'?8:P.k=='h'?8:2)}px + ${P.m}*var(--u)*var(--f));text-indent:calc(${-P.m}*var(--u)*var(--f))">${P.w.map((w,j)=>`<span class="w ${o.ed&&o.ed(pg,w)?'me':''}" ${o.ed?`data-w="${wk(pg,w)}"`:''} style="--x:${w[0]};--y:${w[1]};--w:${w[2]};--h:${w[3]};--d:${w[4]}">${(by[j]||[]).map(([b,l,r])=>`<button class="bl ${b.t=="k"?"":"b"+b.t} ${o.st?o.st(b.id):''}" data-bl="${b.id}" aria-label="빈칸" style="left:${l}%;width:${r}%"></button>`).join('')}</span>`).join('')}</p>`}
+ return`<p data-rp="${pg}:${i}" class="pg ${P.k?'c'+P.k:''} ${o.hl?'hl':''}" style="--i:url(u/${UC.id}/p/h${pg}.${XT});--f:${z};padding-left:calc(${ind+(P.k=='t'?8:P.k=='h'?8:2)}px + ${P.m}*var(--u)*var(--f));text-indent:calc(${-P.m}*var(--u)*var(--f))">${P.w.map((w,j)=>`<span class="w${w[2]>=380?' wd':''}${o.ed&&o.ed(pg,w)?' me':''}" ${o.ed?`data-w="${wk(pg,w)}"`:''} style="--x:${w[0]};--y:${w[1]};--w:${w[2]};--h:${w[3]};--d:${w[4]}">${(by[j]||[]).map(([b,l,r])=>`<button class="bl ${b.t=="k"?"":"b"+b.t} ${o.st?o.st(b.id):''}" data-bl="${b.id}" aria-label="빈칸" style="left:${l}%;width:${r}%"></button>`).join('')}</span>`).join('')}</p>`}
 const im=h=>`<div class="im">${h}</div>`;
 /* 교재 쪽 그대로: 줄을 바꾸지 않고 쪽 그림 위에 빈칸을 덮는다. 좌표 1/2300 쪽 너비 */
 const PX={};for(const p in TI)if(TI[p].length){const w=TI[p].filter(q=>!q.z).flatMap(q=>q.w);if(w.length)PX[p]=[Math.max(0,Math.min(...w.map(x=>x[0]))-24),Math.min(2300,Math.max(...w.map(x=>x[0]+x[2]))+24)]}
@@ -89,7 +89,7 @@ function ref(r){const e=$('#ref');e.hidden=!r;$('#body').classList.toggle('ref',
 /* ---- 목차·두문자 ---- */
 let GO='',T='toc',V={k:(()=>{try{const g=sessionStorage.getItem('cpla1:go');sessionStorage.removeItem('cpla1:go');GO=g||'';return g?'step':'home'}catch(e){return'home'}})()},SD=false,ad=null,open=null,ED=null,DK=null,CB=0,WO=null;const OP=new Set();
 const kids=i=>{const r=[];for(let j=i;j<N.length&&(j==i||N[j].lv>N[i].lv);j++)if(N[j].id)r.push(N[j]);return r};
-function side(){const c=$('#body').classList;c.toggle('sd',SD);c.toggle('tc',!SD&&V.k=='n'&&!ad&&!DK);$('#tree').innerHTML=SD&&T=='dm'?dm():toc();nav()}
+function side(){const c=$('#body').classList;c.toggle('sd',SD);c.toggle('tc',!SD&&V.k=='n'&&!ad&&!DK);$('#tree').innerHTML=SD&&T=='dm'?dm():SD||c.contains('tc')&&!mob()?toc():'';nav()}
 const OUT=()=>!SD&&!ad&&!DK&&(V.k=='home'||V.k=='sub'||V.k=='set');
 const IC={home:'<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>',step:'<path d="M4 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4zM20 5h-3a3 3 0 0 0-3 3"/><path d="M20 5v13h-6"/>',toc:'<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',w:'<path d="M5 4h14v16H5z"/><path d="m9 9 6 6m0-6-6 6"/>',dm:'<path d="M5 19 10 5h1l5 14M7 14h7M19 8v8"/>',l:'<path d="M12 4v16M7 20h10M5 8h14M5 8l-2 6h5zM19 8l-3 6h5z"/>'};
 function nav(){const c=SD?T:ad?(V.k=='w'?'w':'step'):V.k=='w'||V.k=='l'?V.k:'step',w=wOn().length;const sb=OUT()&&V.k=='sub',sw=sb?sumU(SUB.find(s=>s[0]==V.t)[1]).w:0;$('#nav').hidden=OUT()&&!sb;$('#nav').innerHTML=[['home','과목'],sb?['u','단원']:['step','학습'],['w','오답'],['dm','두문자'],['l','조문']].map(([k,t])=>`<button ${sb&&k!='home'?'data-sv':'data-v2'}="${k}" aria-current="${sb?(V.v||'u')==k:c==k}"><svg viewBox="0 0 24 24" aria-hidden="true">${IC[k=='u'?'toc':k]}</svg><span>${t}</span>${k=='w'&&(sb?sw:w)?`<em>${sb?sw:w}</em>`:''}</button>`).join('');
@@ -113,10 +113,12 @@ function dm(){const L=dms(),G=[...new Set(L.map(d=>d.g))];return(L.length?'':non
 /* ---- 본문 ---- */
 
 /* 화면보다 넓은 조각은 그 조각만 줄인다 */
-const fit=r=>{const L=[];r.querySelectorAll('.pg .w').forEach(w=>{if(+w.style.getPropertyValue('--w')<380)return;w.style.removeProperty('--f');const p=w.closest('.pg'),a=w.getBoundingClientRect().width,b=p.clientWidth-(parseFloat(getComputedStyle(p).paddingLeft)||0);if(a>b&&b>0)L.push([w,(parseFloat(getComputedStyle(p).getPropertyValue('--f'))||1)*b/a*.98])});L.forEach(([w,f])=>w.style.setProperty('--f',f))};
-const main=(h,dock,keep)=>{const m=$('#m'),y=m.scrollTop,d=$('#dock');m.className=ED?'edit':'';m.innerHTML=h;d.hidden=!dock;d.innerHTML=dock?`<div>${dock}</div>`:'';fit(m);m.scrollTop=keep?y:0;RDm()};
+const fit=r=>{const L=[];r.querySelectorAll('.wd').forEach(w=>{w.style.removeProperty('--f');const p=w.closest('.pg'),a=w.getBoundingClientRect().width,b=p.clientWidth-(parseFloat(getComputedStyle(p).paddingLeft)||0);if(a>b&&b>0)L.push([w,(parseFloat(getComputedStyle(p).getPropertyValue('--f'))||1)*b/a*.98])});L.forEach(([w,f])=>w.style.setProperty('--f',f))};
+/* 같은 화면을 다시 그릴 때는 달라진 곳만 고친다 */
+const morph=(a,b)=>{const A=a.childNodes,B=b.childNodes;if(A.length!=B.length)return a.replaceChildren(...B);for(let i=A.length-1;i>=0;i--){const x=A[i],y=B[i];if(x.isEqualNode(y))continue;if(x.nodeType!=1||y.nodeType!=1||x.tagName!=y.tagName||/^(SELECT|INPUT|TEXTAREA|SVG)$/i.test(x.tagName)){x.replaceWith(y);continue}for(const t of[...x.attributes])if(!y.hasAttribute(t.name))x.removeAttribute(t.name);for(const t of y.attributes)if(x.getAttribute(t.name)!==t.value)x.setAttribute(t.name,t.value);morph(x,y)}};
+let MV=null;const main=(h,dock,keep)=>{const m=$('#m'),y=m.scrollTop,d=$('#dock');m.className=(ED?'edit':'')+(h.length>2e5?' long':'');if(keep&&MV===V&&m.firstChild&&!ED){const t=document.createElement('template');t.innerHTML=h;morph(m,t.content)}else m.innerHTML=h;MV=V;d.hidden=!dock;d.innerHTML=dock?`<div>${dock}</div>`:'';fit(m);m.scrollTop=keep?y:0;RDm()};
 const go1=(a,t)=>`<div class="row"><button class="tb pri" data-a="${a}">${t}</button></div>`;
-function draw(keep){guard();if(!keep)document.querySelectorAll('.cf').forEach(e=>e.remove());side();if(DK)return deck();if(ad)return quiz(ad);const k=V.k;if(k=='lx'&&LX)return learn(keep);if(k=='home')return home();if(k=='sub')return subj(keep);if(k=='set')return main(CPLA.panel()+`<section class="pn sets"><span class="g"><b>소리</b><br><span class="s">맞고 틀릴 때 나는 효과음</span></span><button class="tb" data-so aria-pressed="${!!P.snd}">${P.snd?'켜짐':'꺼짐'}</button></section>`);if(k=='w')return wrong(keep);if(k=='l')return law();if(k=='n')return notes(kids(V.i),N[V.i].lv==1?'THEME '+N[V.i].t:N[V.i].t,null,keep);
+function draw(keep){guard();if(window.UPD&&top0())return location.reload();if(!keep)document.querySelectorAll('.cf').forEach(e=>e.remove());side();if(DK)return deck();if(ad)return quiz(ad);const k=V.k;if(k=='lx'&&LX)return learn(keep);if(k=='home')return home();if(k=='sub')return subj(keep);if(k=='set')return main(CPLA.panel()+`<section class="pn sets"><span class="g"><b>소리</b><br><span class="s">맞고 틀릴 때 나는 효과음</span></span><button class="tb" data-so aria-pressed="${!!P.snd}">${P.snd?'켜짐':'꺼짐'}</button></section>`);if(k=='w')return wrong(keep);if(k=='l')return law();if(k=='n')return notes(kids(V.i),N[V.i].lv==1?'THEME '+N[V.i].t:N[V.i].t,null,keep);
  return map(keep)}
 const head=()=>`<h2>${nm(ST[S.step])}</h2>`;
 const OPN=new Set();
@@ -174,7 +176,7 @@ const lxFor=(id,rv)=>{const o=S.lx;return o&&o.path==id&&!!o.rv==!!rv?o:null};
 function backL(o){const X=LX;if(!X||!o)return;X.m=o.m;X.lv=o.lv||X.lv;loadIt();if(!o.m)return;const ids=new Set(X.L.map(b=>b.id)),q=(o.q||[]).filter(i=>ids.has(i));X.st=Object.fromEntries(Object.entries(o.st||{}).filter(([k])=>ids.has(k)));X.op=new Set((o.op||[]).filter(i=>ids.has(i)&&!q.includes(i)));X.q=q}
 function loadIt(){if(RD.on)rdStop();const X=LX,I=X.it[X.i];if(!I)return;let L=I.b.flatMap(b=>blanksOf(b,X.lv));if(X.only)L=L.filter(b=>X.only.has(b.id));if(X.m==1)L=L.filter(b=>b.t!='c'&&b.t!='m');X.L=L;X.q=L.map(b=>b.id);X.op=new Set();X.st={};X.see=0;X.op4=null;X.pk=null}
 const curB=()=>LX.L.find(b=>b.id==LX.q[0]);
-function learn(keep){const X=LX;if(X.i>=X.it.length)return learnEnd();const I=X.it[X.i],n=I.n,c=X.m?curB():null,T=X.L.length,dn=X.m?T-new Set(X.q).size:0;
+function learn(keep){const X=LX;if(X.i>=X.it.length)return learnEnd();if(!keep)preL();const I=X.it[X.i],n=I.n,c=X.m?curB():null,T=X.L.length,dn=X.m?T-new Set(X.q).size:0;
  if(X.m&&!c)return itemDone();
  const st=id=>X.op.has(id)?'op '+(X.st[id]||''):id==X.q[0]?'cur':'';
  main(`<div>${X.step!=null?`<p class="s">${S.round}바퀴 · ${S.step+1}/${ST.length}단계 · ${X.i+1}/${X.it.length}번째 항목</p>`:`<p class="s">${X.path?(X.rv?'틀렸던 곳 다시 보기':nS(X.path).n+1+'회독'):`${X.i+1}/${X.it.length}번째 항목`}</p>`}<h2>${th(n)} ${n.t}${n.hot?' <span class="hot">빈출</span>':''}</h2>${RD.ok&&!X.m?rdBtn(I.b):''}
@@ -185,7 +187,7 @@ function learn(keep){const X=LX;if(X.i>=X.it.length)return learnEnd();const I=X.
  X.m==1?(c.t=='o'?`<div class="ox sm">${['O','X'].map(v=>`<button data-pk="${v}" class="${X.pk==v?(v==c.tx?'y':'n'):''}">${v}</button>`).join('')}</div>`:`<div class="op4">${(X.op4=X.op4||opts(c)).map((b,i)=>`<button data-pk="${i}" class="${X.pk!=null&&b==c?'y':X.pk==i?'n':''}">${chipIm(b)}</button>`).join('')}</div>`):
  X.see?'<div class="row"><button class="tb o" data-lk="1">알았음</button><button class="tb x" data-lk="0">몰랐음</button></div>':'<button class="tb pri" style="width:100%" data-a="lsee">빈칸을 누르거나 여기를 누르면 정답</button>',keep);
  if(X.m){const e=$('.bl.cur')||$(`[data-bl="${CSS.escape(X.q[0])}"]`),m=$('#m');if(e){const a=e.getBoundingClientRect(),r=m.getBoundingClientRect();if(a.top<r.top+60||a.bottom>r.bottom-50)m.scrollTop+=a.top-r.top-r.height*.4;const v=e.closest('.pv');if(v&&v.scrollWidth>v.clientWidth+4){const c=v.getBoundingClientRect();if(a.left<c.left+10||a.right>c.right-10)v.scrollLeft+=a.left-c.left-c.width*.3}}}}
-function pickOp(v){const X=LX,c=curB();if(!c||X.pk!=null)return;const ok=c.t=='o'?v==c.tx:X.op4[+v]==c;X.pk=v;X.op.add(c.id);judge(c,ok);learn(true);setTimeout(()=>{if(LX!=X||X.pk==null)return;adv(c,ok)},ok?420:1300)}
+function pickOp(v){const X=LX,c=curB();if(!c||X.pk!=null)return;const ok=c.t=='o'?v==c.tx:X.op4[+v]==c;X.pk=v;X.op.add(c.id);judge(c,ok);learn(true);setTimeout(()=>{if(LX!=X||X.pk==null)return;adv(c,ok)},ok?300:1300)}
 function judge(c,ok){const X=LX;X.st[c.id]=ok?(X.st[c.id]=='g'||!X.st[c.id]?'g':'h'):'n';if(ok){X.r++;CB++;snd('ok',CB);buzz(12);if(CB%10==0){snd('combo');toast(CB+'칸 연속')}}else{X.w++;CB=0;snd('ng');buzz(50)}if(X.m==2||!ok)setB(c.id,ok&&X.st[c.id]=='g');else if(c.id[0]!='p'&&!S.mine['b:'+c.id])S.mine['b:'+c.id]={k:'b',on:0,n:0,p:1,ts:Date.now()};save()}
 /* 모른 빈칸은 네 칸 뒤에 다시 가려서 나온다 */
 function adv(c,ok){setTimeout(keepL);const X=LX;X.q.shift();X.pk=null;X.op4=null;X.see=0;if(!ok){X.q.splice(Math.min(4,X.q.length),0,c.id);if(X.q[0]!=c.id||X.q.length==1)X.op.delete(c.id)}learn(true)}
@@ -193,6 +195,7 @@ function itemDone(){const X=LX;X.nd=1;snd('stamp');const ms=X.L.filter(b=>X.st[b
  const st=id=>'op '+(X.st[id]||'');main(`<div><h2>${X.m==1?'고르기':'떠올리기'} 완료</h2><p class="s">${X.L.length}칸 중 한 번에 맞힌 것 ${X.L.length-ms}칸${ms?` · 붉은 칸 ${ms}개가 틀렸던 곳입니다`:''}</p></div><section class="pn">${X.it[X.i].b.map(b=>note(b,{cov:X.L,st})).join('')}</section>`,
  `<div class="row">${X.m==1?'<button class="tb pri" data-lm="2">이제 보기 없이 떠올리기</button>':`<button class="tb" data-lm="2">다시</button>${X.path?`<button class="tb pri" data-a="pq">${(X.rv?wkQ(X.it[X.i].n):X.it[X.i].n.q).length?'이어서 문제 풀기':'완료'}</button>`:`<button class="tb pri" data-a="lnext">${last?'마치기':'다음 항목'}</button>`}`}</div>`)}
 function lnext(){const X=LX;X.i++;X.m=X.m0||0;if(X.i<X.it.length)loadIt();if(X.step!=null){S.lr={step:S.step,i:X.i};save()}learn()}
+const preL=()=>pre(()=>{const X=LX,n=X&&X.path?PATH[PATH.findIndex(n=>n.id==X.path)+1]:X&&X.it[X.i+1]?.n,m=X&&X.it[X.i]?.n;return(m?.q||[]).slice(0,3).map(stem).join('')+(n?n.b.map(b=>note(b)).join(''):'')});
 function learnEnd(){const X=LX,w=WK().length;main(`<div class="pn" style="text-align:center">${X.step!=null?head():'<h2>빈칸 외우기 끝</h2>'}<div class="seal">개념<small>완료</small></div><p style="font-size:18px">외운 핵심 빈칸 ${known()}/${CORE.length}</p><p class="s" style="margin-top:6px">${w?`아직 모르는 빈칸 ${w}개는 오답 화면에 모아 두었습니다`:'모르는 빈칸이 없습니다'}</p></div>`,X.step!=null?go1('next',ST[S.step+1]&&!isC(ST[S.step+1][0])?'문제로 점검하기':'다음 단계로'):go1('lend','돌아가기'));if(!X.fx){X.fx=1;snd('clear');confetti()}}
 const none=()=>main(`<div class="pn">${head()}<p style="margin-top:12px">틀린 문제와 모르는 빈칸이 없어서 볼 것이 없습니다.</p></div>`,go1('next','다음 단계로'));
 function pick(u){const L=uq(u),c=L.filter(core).length,H=L.filter(q=>q.f>=5).length;main(`<div class="pn">${head()}<p style="margin-top:12px">핵심은 ${UC.core}입니다. 빈출은 5회 이상 나온 지문입니다. 전부를 골라도 핵심부터 나옵니다.</p></div>`,`<div class="row"><button class="tb pri" data-s="core">핵심만 ${c}</button>${H?`<button class="tb" data-s="hot">빈출만 ${H}</button>`:''}<button class="tb" data-s="all">전부 ${L.length}</button></div>`)}
@@ -200,7 +203,7 @@ const srcs=q=>`<button class="chip" data-r='{"k":"b","b":"${q.b}","n":${q.n}}'>$
 const trap=n=>UC.trap.includes(n);
 const nmT=q=>q.nm?`<span class="tag" style="color:var(--st)">노무 ${q.nm}</span>`:'';
 const freq=q=>q.f>=5?`<span class="tag" style="color:var(--ng)">빈출 ${q.f}회</span>`+nmT(q):`<span class="tag s">${q.f?q.f+'회':UC.sub=='노동법'?'창작':'모의'}</span>`+nmT(q);
-function quiz(z){if(z.i>=z.q.length)return res(z);const q=by(z.q[z.i]),r=rec(q.n),a=open,g=hit(q,a),w=W(q.n);
+function quiz(z){if(z.i>=z.q.length)return res(z);pre(()=>(z.q[z.i+1]!=null?stem(z.q[z.i+1])+exIm(z.q[z.i+1]):'')+exIm(z.q[z.i]));const q=by(z.q[z.i]),r=rec(q.n),a=open,g=hit(q,a),w=W(q.n);
  main(`<div class="pn"><div class="row">${freq(q)}${a&&trap(q.n)?'<span class="tag trap">함정</span>':''}${r[1]&&!a?`<span class="hot">${r[1]}번 틀림</span>`:''}<span class="sp"></span>${CB>1?`<span class="cb">${CB}연속</span>`:''}<span class="s">${z.i+1}/${z.q.length}</span></div><div class="stem" data-q="${q.n}">${stem(q.n)}</div>
  ${a?`<div class="ans ${g?'':'bad'}"><b>${g?'맞았습니다':'틀렸습니다'} · 정답 ${q.a}</b>${exIm(q.n)}</div><div class="row" style="margin-top:12px">${srcs(q)}</div>${g?`<div class="row" style="margin-top:12px"><button class="chip" data-a="addw" aria-pressed="${!!w?.on}">${w?.on?'오답노트에 있음':'오답노트에 넣기'}</button></div>`:`<p class="s" style="margin-top:14px">오답노트에 넣었습니다</p>`}`:''}</div>`,
  a?go1('nq','다음 문제'):q.mc?`<div class="ox mc">${[...'①②③④⑤'].map(v=>`<button data-o="${v}">${v}</button>`).join('')}</div>`:`<div class="ox"><button data-o="O">O</button><button data-o="X">X</button></div>`)}
@@ -215,7 +218,7 @@ function res(z){const pt=z.node!=null||z.grp!=null;if(pt&&!z.fx){S.qz=null;S.lx=
  if(!z.fx){z.fx=1;NX=k;snd('stamp');setTimeout(()=>snd('clear'),180);buzz([30,60,30]);if(p>=80&&all>=3)confetti()}}
 let NX=null;
 const SUB=['노동법','민법','사회보험법','경영학'].map(t=>[t,CPLA.units.filter(u=>u.sub==t).map(u=>[u.id,u.title,u.count,u.part||'',u.th||''])]),HG={};
-const prU=id=>{if(id==UC.id)return S;try{return JSON.parse(localStorage.getItem('cpla1:'+id))}catch(e){return null}},gotU=s=>s?Object.keys(s.q||{}).filter(k=>s.q[k][2]&&!(s.mine||{})['w:'+k]?.on).length:0,begU=s=>!!s&&(gotU(s)||Object.values(s.mine||{}).some(o=>o.k=='n'||o.k=='w'));
+const PU={},prU=id=>{if(id==UC.id)return S;let t=null;try{t=localStorage.getItem('cpla1:'+id)}catch(e){}const o=PU[id];if(o&&o[0]===t)return o[1];let v=null;try{v=JSON.parse(t)}catch(e){}PU[id]=[t,v];return v},gotU=s=>s?Object.keys(s.q||{}).filter(k=>s.q[k][2]&&!(s.mine||{})['w:'+k]?.on).length:0,begU=s=>!!s&&(gotU(s)||Object.values(s.mine||{}).some(o=>o.k=='n'||o.k=='w'));
 const sumU=L=>L.reduce((a,u)=>{const s=prU(u[0]);a.g+=gotU(s);a.c+=u[2];a.w+=s?Object.values(s.mine||{}).filter(o=>o.k=='w'&&o.on).length:0;return a},{g:0,c:0,w:0}),num=n=>n.toLocaleString('ko-KR'),pb=(g,c)=>`<span class="lb"><b style="width:${c?Math.max(g?1:0,g/c*100):0}%"></b></span>`;
 const chev='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 /* 과목 고르기 */
@@ -339,6 +342,9 @@ function nq(){$('#toast').hidden=true;(ad||S.sess).i++;open=null;ref(null);if(!a
 document.addEventListener('keydown',e=>{if(/INPUT|TEXTAREA/.test(e.target.tagName))return;if(e.key=='Escape')return ref(null);if(e.ctrlKey||e.metaKey||DK||!(ad||V.k=='step'))return;const z=ad;if(!z||!z.q||z.i>=z.q.length||!$('.stem'))return;const v={o:'O',x:'X','ㅐ':'O','ㅌ':'X'}[e.key.toLowerCase()];if(v&&!open&&!by(z.q[z.i]).mc)answer(v);else if(e.key=='Enter'&&open){e.preventDefault();nq()}});
 let lw=mob();addEventListener('resize',()=>{if(lw!=mob()){lw=mob();side()}fit($('#m'))});
 if(!mine('n').length){let k=0;for(const n of PATH)if(n.q.length&&n.q.every(q=>S.q[q]))S.mine['n:'+n.id]={k:'n',st:0,n:1,sq:++k,ts:1}}
+window.canSwap=()=>top0();
+/* 다음에 볼 그림을 한가할 때 미리 받아 둔다 */
+const idle=window.requestIdleCallback||(f=>setTimeout(f,200)),PRE=new Set();function pre(f){idle(()=>{try{for(const[,u]of f().matchAll(/url\((u\/[^)]+)\)/g))if(!PRE.has(u)){PRE.add(u);const i=new Image();i.decoding='async';i.src=u}}catch(e){}})}
 window.toastX=toast;window.redrawX=()=>{if(OUT())draw(true);else nav()};
 if(GO&&GO!='1')goTo(GO);fz();draw();
 }

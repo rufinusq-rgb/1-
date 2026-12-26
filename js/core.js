@@ -21,14 +21,17 @@ async function absorb(units){let n=0;const cur=await localAll();for(const id in 
 /* ---- 교재 묶음: zip 안의 u/<단원>/… ---- */
 /* 단원 이름에서 「2차 THEME 09」「1차만」을 떼고, 2차 번호는 th로 따로 둔다 */
 const neat=u=>{const m=u.title.match(/^2차 (THEME [\d~·]+) (.+)$/);return m?{...u,title:m[2],th:m[1]}:{...u,title:u.title.replace(/^1차만 /,'')}};
+const zipLib=()=>window.JSZip?Promise.resolve():new Promise((ok,no)=>{const e=document.createElement('script');e.src='js/jszip.min.js';e.onload=ok;e.onerror=()=>no(new Error('압축 도구를 불러오지 못했습니다'));document.body.append(e)});
 const Books={
- async list(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(neat(await(await c.match(r)).json()))}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
- async add(blob,prog){const z=await JSZip.loadAsync(blob),F=Object.keys(z.files).filter(n=>!z.files[n].dir&&/^u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」로 시작하는 zip 파일을 골라 주세요');
+ /* 교재 목록은 기기에 적어 두고, 교재를 넣거나 맞출 때만 다시 훑는다(파일이 3천 개가 넘어 매번 훑으면 느리다) */
+ async list(all){if(!all)try{const L=JSON.parse(ls.get('cpla1:units'));if(L?.length)return L.map(neat)}catch(e){}const R=await Books.scan();ls.set('cpla1:units',JSON.stringify(R));return R.map(neat)},
+ async scan(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(await(await c.match(r)).json())}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
+ async add(blob,prog){await zipLib();ls.del('cpla1:units');const z=await JSZip.loadAsync(blob),F=Object.keys(z.files).filter(n=>!z.files[n].dir&&/^u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」로 시작하는 zip 파일을 골라 주세요');
   const c=await caches.open(CFG.CACHE),T={js:'text/javascript; charset=utf-8',json:'application/json',jpg:'image/jpeg',png:'image/png',webp:'image/webp'};let i=0;
   for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await z.files[n].async('arraybuffer'),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
   if(z.files['backup.json']){const b=JSON.parse(await z.files['backup.json'].async('string'));if(b.app=='cpla1')await absorb(b.units||{})}
   try{await navigator.storage?.persist?.()}catch(e){}return M.length},
- async zip(id){const c=await caches.open(CFG.CACHE),z=new JSZip();for(const r of await c.keys())if(r.url.startsWith(BASE+'u/'+id+'/'))z.file(r.url.slice(BASE.length),await(await c.match(r)).arrayBuffer());return z.generateAsync({type:'blob',compression:'STORE'})}};
+ async zip(id){await zipLib();const c=await caches.open(CFG.CACHE),z=new JSZip();for(const r of await c.keys())if(r.url.startsWith(BASE+'u/'+id+'/'))z.file(r.url.slice(BASE.length),await(await c.match(r)).arrayBuffer());return z.generateAsync({type:'blob',compression:'STORE'})}};
 /* ---- 구글드라이브: 이 앱이 만든 파일만 다룬다 ---- */
 const err=(m,c)=>Object.assign(new Error(m),{code:c});let TC,TW;
 const gis=()=>window.google?.accounts?.oauth2?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://accounts.google.com/gsi/client';s.onload=ok;s.onerror=()=>{s.remove();no(err('구글 로그인을 불러오지 못했습니다. 인터넷을 확인해 주세요'))};document.head.append(s)});
@@ -43,7 +46,7 @@ const Drive={
  async save(name,blob,mime,old){const i=await Drive.api('/upload/drive/v3/files'+(old?'/'+old.id:'')+'?uploadType=resumable',{method:old?'PATCH':'POST',headers:{'Content-Type':'application/json; charset=UTF-8','X-Upload-Content-Type':mime},body:JSON.stringify(old?{}:{name,parents:[await Drive.dir()]})});const r=await fetch(i.headers.get('Location'),{method:'PUT',headers:{'Content-Type':mime},body:blob});if(!r.ok)throw err('드라이브에 올리지 못했습니다 '+r.status)},
  read:async id=>Drive.api('/drive/v3/files/'+id+'?alt=media')};
 /* 드라이브 최신본을 읽어 합친 다음 올린다. 못 읽으면 덮지 않는다 */
-const GAP=60000;let busy=null,dirty=false,tm,last=0,bad='';const later=()=>{clearTimeout(tm);tm=setTimeout(sync,bad?30000:Math.max(4000,GAP-(Date.now()-last)))};
+const GAP=180000;let busy=null,dirty=false,tm,last=0,bad='';const later=()=>{clearTimeout(tm);tm=setTimeout(sync,bad?30000:Math.max(4000,GAP-(Date.now()-last)))};
 async function syncNow(){const F=await Drive.files(),f=F.find(x=>x.name==CFG.LATEST);let R={};if(f){const j=await(await Drive.read(f.id)).json();if(j.app!='cpla1'||!j.units)throw err('드라이브의 기록 파일을 읽을 수 없어 올리지 않았습니다');R=j.units}
  await absorb(R);const L=await localAll();if(Object.keys(L).some(id=>!same(L[id],R[id]))){const d=new Date(),day=`기록_${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}.json`,b=new Blob([JSON.stringify({app:'cpla1',v:1,saved:d.toISOString(),units:L})],{type:'application/json'});await Drive.save(CFG.LATEST,b,'application/json',f);const o=F.find(x=>x.name==day);if(!o||!(Date.now()-(+ls.get('cpla1:dy')||0)<12e5)){await Drive.save(day,b,'application/json',o);ls.set('cpla1:dy',''+Date.now())}}}
 function sync(){clearTimeout(tm);if(!Drive.tok()){paint();return Promise.resolve(false)}if(busy)return busy;dirty=false;busy=syncNow().then(()=>{last=Date.now();bad='';return true},e=>{dirty=true;bad=e.message;return false}).finally(()=>{busy=null;paint();if(dirty)later()});paint();return busy}
@@ -52,7 +55,7 @@ const paint=()=>{const e=document.querySelector('#sv2'),s=status();if(e){e.textC
 const line=()=>busy?'드라이브에 저장하는 중':!Drive.tok()?(Drive.used()?'기록은 기기에 저장되고 있습니다. 드라이브 연결이 끝났으니 다시 눌러 주세요.':'기록은 이 기기에만 저장됩니다. 연결하면 드라이브에도 저장됩니다.'):bad?'드라이브에 저장하지 못했습니다: '+bad:'드라이브에 저장됨'+(last?' '+new Date(last).toTimeString().slice(0,5):'');
 addEventListener('online',()=>dirty&&sync());document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='hidden'?dirty:Drive.tok())sync()});setInterval(paint,60000);
 /* 교재 묶음을 드라이브와 맞춘다: 한쪽에만 있거나 더 새것이면 옮긴다. 지우지 않는다 */
-const bookPlan=async()=>{const F=await Drive.files(),L=await Books.list(),R={};for(const f of F){const m=f.name.match(/^교재_(.+)_v(\d+)\.zip$/);if(m&&f.size!=='0'&&!(R[m[1]]?.v>=+m[2]))R[m[1]]={v:+m[2],f}}
+const bookPlan=async()=>{const F=await Drive.files(),L=await Books.list(1),R={};for(const f of F){const m=f.name.match(/^교재_(.+)_v(\d+)\.zip$/);if(m&&f.size!=='0'&&!(R[m[1]]?.v>=+m[2]))R[m[1]]={v:+m[2],f}}
  return{L,R,up:L.filter(u=>!(R[u.id]?.v>=u.ver)),dn:Object.keys(R).filter(id=>{const u=L.find(u=>u.id==id);return!u||u.ver<R[id].v})}};
 const again=async f=>{for(let k=0;;k++)try{return await f()}catch(e){if(k>2||e.code=='auth'||e.name=='QuotaExceededError')throw e;await new Promise(r=>setTimeout(r,1500*(k+1)))}};
 async function syncBooks(say){let wl=null;const awake=async()=>{try{if(document.visibilityState=='visible')wl=await navigator.wakeLock?.request('screen')}catch(e){}};document.addEventListener('visibilitychange',awake);awake();let up=0,dn=0,A=0;
@@ -79,8 +82,12 @@ window.claude={use:async n=>n=='db'?db:null};
 /* ---- 시작 ---- */
 const load=s=>new Promise((ok,no)=>{const e=document.createElement('script');e.src=s;e.onload=ok;e.onerror=()=>no(new Error(s));document.body.append(e)});
 function boot0(m=''){document.querySelector('#app').hidden=true;let w=document.querySelector('#wel');if(!w){w=document.createElement('main');w.id='wel';document.body.append(w)}w.innerHTML=`<h1>노무사 1차 회독</h1><p>교재 묶음 파일을 넣으면 시작합니다. 전에 쓰던 기기가 있으면 드라이브를 연결해서 받을 수 있습니다.</p>${m?`<p class="hot">${m}</p>`:''}${panel()}`}
-async function boot(){let U=[];try{if('serviceWorker'in navigator){await navigator.serviceWorker.register('sw.js');await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(ok=>{navigator.serviceWorker.addEventListener('controllerchange',ok,{once:true});setTimeout(ok,2500)});if(!navigator.serviceWorker.controller&&!sessionStorage.getItem('cpla1:rl')){sessionStorage.setItem('cpla1:rl','1');return location.reload()}}U=await Books.list()}catch(e){return boot0('이 브라우저에서는 교재를 저장할 수 없습니다. 크롬이나 삼성 인터넷에서 열어 주세요.')}
+async function boot(){let U=[];try{const N='serviceWorker'in navigator?navigator.serviceWorker:null,had=!!N?.controller;if(N){const g=N.register('sw.js',{updateViaCache:'none'});
+  /* 새 판이 받아지면 처음 화면에서만 갈아 끼운다 */
+  if(had){g.catch(()=>{});N.addEventListener('controllerchange',()=>{window.UPD=1;if(!window.CPLA.units.length||window.canSwap?.())location.reload()})}
+  else{await g;await N.ready;if(!N.controller)await new Promise(ok=>{N.addEventListener('controllerchange',ok,{once:true});setTimeout(ok,2500)});if(!N.controller&&!sessionStorage.getItem('cpla1:rl')){sessionStorage.setItem('cpla1:rl','1');return location.reload()}}}
+  U=await Books.list()}catch(e){return boot0('이 브라우저에서는 교재를 저장할 수 없습니다. 크롬이나 삼성 인터넷에서 열어 주세요.')}
  if(!U.length){boot0();if(Drive.tok())bookPlan().then(P=>P.dn.length&&msg(`드라이브에 교재 ${P.dn.length}단원이 있습니다. 「드라이브에서 교재 받기」를 누르세요`),()=>{});return}const c=U.find(u=>u.id==ls.get('cpla1:cur'))||U[0];window.CPLA.units=U;window.CPLA.cur=c.id;
- try{for(const f of c.files)await load(`u/${c.id}/${f}?v=${c.ver}`);await load('app.js')}catch(e){return boot0(`「${c.title}」을 열지 못했습니다. 교재 묶음을 다시 넣어 주세요.`)}if(Drive.tok())sync()}
+ try{for(const f of c.files)await load(`u/${c.id}/${f}?v=${c.ver}`);await load('app.js');sessionStorage.removeItem('cpla1:re')}catch(e){ls.del('cpla1:units');if(!sessionStorage.getItem('cpla1:re')){sessionStorage.setItem('cpla1:re','1');return location.reload()}return boot0(`「${c.title}」을 열지 못했습니다. 교재 묶음을 다시 넣어 주세요.`)}if(Drive.tok())sync()}
 window.CPLA={CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
 })();
