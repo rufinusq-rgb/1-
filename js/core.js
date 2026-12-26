@@ -22,15 +22,22 @@ async function absorb(units){let n=0;const cur=await localAll();for(const id in 
 /* 단원 이름에서 「2차 THEME 09」「1차만」을 떼고, 2차 번호는 th로 따로 둔다 */
 const neat=u=>{const m=u.title.match(/^2차 (THEME [\d~·]+) (.+)$/);return m?{...u,title:m[2],th:m[1]}:{...u,title:u.title.replace(/^1차만 /,'')}};
 const zipLib=()=>window.JSZip?Promise.resolve():new Promise((ok,no)=>{const e=document.createElement('script');e.src='js/jszip.min.js';e.onload=ok;e.onerror=()=>no(new Error('압축 도구를 불러오지 못했습니다'));document.body.append(e)});
+/* zip 읽기: 파일을 통째로 메모리에 올리지 않고 필요한 조각만 꺼낸다(큰 묶음을 폰에서 넣을 때 멈추지 않게). 압축 안 된 것은 조각 그대로 저장한다 */
+const ZE='zip 파일이 깨졌거나 끝까지 받아지지 않았습니다. 다시 받아 주세요';
+async function unz(f){const dv=async(a,b)=>new DataView(await f.slice(a,b).arrayBuffer()),n=f.size,a=Math.max(0,n-65557),t=await dv(a,n);let e=t.byteLength-22;while(e>=0&&t.getUint32(e,true)!=0x06054b50)e--;if(e<0)throw new Error(ZE);
+ const c=await dv(t.getUint32(e+16,true),t.getUint32(e+16,true)+t.getUint32(e+12,true)),D=new TextDecoder,o={};let p=0;
+ for(let k=t.getUint16(e+10,true);k--;){if(c.getUint32(p,true)!=0x02014b50)throw new Error(ZE);const m=c.getUint16(p+10,true),sz=c.getUint32(p+20,true),L=c.getUint16(p+28,true),off=c.getUint32(p+42,true),nm=D.decode(new Uint8Array(c.buffer,c.byteOffset+p+46,L));p+=46+L+c.getUint16(p+30,true)+c.getUint16(p+32,true);if(nm.endsWith('/'))continue;
+  o[nm]=async()=>{const h=await dv(off,off+30);if(h.byteLength<30||h.getUint32(0,true)!=0x04034b50)throw new Error(ZE);const s=off+30+h.getUint16(26,true)+h.getUint16(28,true),b=f.slice(s,s+sz);if(b.size!=sz)throw new Error(ZE);if(!m)return b;if(m!=8)throw new Error(ZE);return new Response(b.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob()}}
+ return o}
 const Books={
  /* 교재 목록은 기기에 적어 두고, 교재를 넣거나 맞출 때만 다시 훑는다(파일이 3천 개가 넘어 매번 훑으면 느리다) */
  async list(all){if(!all)try{const L=JSON.parse(ls.get('cpla1:units'));if(L?.length)return L.map(neat)}catch(e){}const R=await Books.scan();ls.set('cpla1:units',JSON.stringify(R));return R.map(neat)},
  async scan(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(await(await c.match(r)).json())}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
- async add(blob,prog){await zipLib();const S0=ls.get('cpla1:snd');ls.del('cpla1:units');const z=await JSZip.loadAsync(blob),F=Object.keys(z.files).filter(n=>!z.files[n].dir&&/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
+ async add(blob,prog){const S0=ls.get('cpla1:snd');ls.del('cpla1:units');const z=await unz(blob),F=Object.keys(z).filter(n=>/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
   const c=await caches.open(CFG.CACHE),T={js:'text/javascript; charset=utf-8',json:'application/json',jpg:'image/jpeg',png:'image/png',webp:'image/webp'};let i=0;
-  for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await z.files[n].async('arraybuffer'),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
-  if(z.files['backup.json']){const b=JSON.parse(await z.files['backup.json'].async('string'));if(b.app=='cpla1')await absorb(b.units||{})}
-  const SM=M.filter(n=>n[0]=='s');if(SM.length){const o=S0?JSON.parse(S0):await Books.snd(1);for(const n of SM)o[n.slice(2,-5)]=JSON.parse(await z.files[n].async('string')).v;ls.set('cpla1:snd',JSON.stringify(o))}
+  for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await z[n](),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
+  if(z['backup.json']){const b=JSON.parse(await(await z['backup.json']()).text());if(b.app=='cpla1')await absorb(b.units||{})}
+  const SM=M.filter(n=>n[0]=='s');if(SM.length){const o=S0?JSON.parse(S0):await Books.snd(1);for(const n of SM)o[n.slice(2,-5)]=JSON.parse(await(await z[n]()).text()).v;ls.set('cpla1:snd',JSON.stringify(o))}
   try{await navigator.storage?.persist?.()}catch(e){}return M.length},
  /* AI 목소리 묶음: s/<단원>.json(문단 자리) + s/<단원>.bin(소리). 있는 것 목록은 cpla1:snd */
  async snd(all){if(!all)try{const o=JSON.parse(ls.get('cpla1:snd'));if(o)return o}catch(e){}const c=await caches.open(CFG.CACHE),o={};for(const r of await c.keys()){const m=r.url.startsWith(BASE)&&r.url.slice(BASE.length).match(/^s\/([a-z0-9-]+)\.json$/);if(m)try{o[m[1]]=(await(await c.match(r)).json()).v}catch(e){}}ls.set('cpla1:snd',JSON.stringify(o));return o},
