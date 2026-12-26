@@ -143,7 +143,7 @@ function opts(b){const k=nzo(b.tx),o=[],ok=x=>x&&nzo(x.tx)!=k&&!o.includes(x);fo
  const n=k.length||4,pool=shuf([...UQ.values()].filter(x=>{const t=nzo(x.tx);return ok(x)&&!t.includes(k)&&!k.includes(t)&&!(b.b.startsWith('b32')&&x.b.startsWith('b32'))&&!(x.b==b.b&&x.t=='r')}));const dg=/\d/.test(k);pool.sort((x,y)=>(dg?(/\d/.test(x.tx)?0:9)-(/\d/.test(y.tx)?0:9):0)+Math.abs(nzo(x.tx).length-n)-Math.abs(nzo(y.tx).length-n));
  const ty=x=>TI[x.f[0][0]][x.f[0][1]].k+x.bd,sm=pool.filter(x=>ty(x)==ty(b)&&Math.abs(nzo(x.tx).length-n)<=4),pl=sm.length>=3-o.length?sm:pool;for(const x of shuf(pl.slice(0,9)))if(o.length<3)o.push(x);return shuf([b,...o.slice(0,3)])}
 /* ---- 소리로 읽기: 클로드 목소리(tts), 없으면 기기 목소리. 교재 글자층(TX)을 읽는다 ---- */
-const RD={ok:false,on:false,L:[],i:0,run:0,pause:false,t:null,bad:false,dev:typeof speechSynthesis!='undefined'&&typeof SpeechSynthesisUtterance!='undefined'};RD.ok=RD.dev;
+const RD={ok:false,on:false,L:[],i:0,run:0,pause:false,t:null,bad:false,dev:typeof speechSynthesis!='undefined'&&typeof SpeechSynthesisUtterance!='undefined'};RD.ok=RD.dev||(()=>{try{return !!Object.keys(JSON.parse(localStorage.getItem('cpla1:snd'))||{}).length}catch(e){return false}})();
 (async()=>{try{RD.t=await window.claude?.use?.('tts')}catch(e){}if(RD.t){try{RD.t.onLine(x=>{if(RD.on&&x.id!=null){const k=RD.L.findIndex(l=>l.id==x.id);if(k>=0){RD.i=k;RDm(1)}}})}catch(e){}if(!RD.ok){RD.ok=true;if(!ED&&!ad&&!DK)draw(true)}}})();
 const rdBtn=bs=>`<button class="chip rdb" data-rd="${bs}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/></svg>소리로 듣기</button>`;
 const RT=[1,1.25,1.5,.8];
@@ -152,19 +152,29 @@ const vRank=v=>(/natural|neural|online|premium|enhanced|프리미엄|고품질|�
 const koV=()=>RD.dev?speechSynthesis.getVoices().filter(v=>/^ko/i.test(v.lang)).map((v,i)=>[v,i]).sort((a,b)=>vRank(b[0])-vRank(a[0])||a[1]-b[1]).map(x=>x[0]):[];
 const myV=()=>{const L=koV();return L.find(v=>v.voiceURI==P.vo)||L[0]};
 const vName=(v,i)=>esc(v.name.replace(/^Microsoft |\(Natural\)|\s*-\s*Korean.*$|Online/g,'').replace(/^ko[-_]kr[-_]?/i,'').trim()||'목소리 '+(i+1));
-function voSet(){if(!RD.dev)return'';const L=koV(),m=myV();return `<section class="pn sets" style="display:block"><b>읽어 주는 목소리</b><p class="s">${L.length>1?'누르면 그 목소리로 한 문장을 들려주고, 그대로 정해집니다.':L.length?'이 기기에는 한국어 목소리가 하나뿐입니다. 휴대폰 설정의 「글자 읽어주기(TTS)」에서 다른 엔진으로 바꾸거나 음성을 더 받으면 바뀝니다.':'이 기기에서 한국어 목소리를 찾지 못했습니다.'}</p><div class="row" style="margin-top:10px;flex-wrap:wrap">${L.map((v,i)=>`<button class="chip" data-vo="${i}" aria-pressed="${v==m}">${v==m?'✓ ':''}${vName(v,i)}</button>`).join('')}</div></section>`}
-function voTry(i){const v=koV()[i];if(!v)return;P.vo=v.voiceURI;ui();rdStop();const u=new SpeechSynthesisUtterance('사용자는 근로자를 정당한 이유 없이 해고하지 못한다.');u.lang='ko-KR';u.voice=v;u.rate=P.rt||1;RD.u=u;speechSynthesis.speak(u);draw(true)}
+/* AI 목소리: 미리 만든 소리 묶음(s/<단원>). P.ai===0이면 기기 목소리를 쓴다 */
+const SN={p:null,au:null,url:null};
+const snLoad=()=>SN.p=SN.p||(window.CPLA?.Books?.sound?CPLA.Books.sound(UC.id).catch(()=>null):Promise.resolve(null));
+const snHas=()=>{try{return Object.keys(JSON.parse(localStorage.getItem('cpla1:snd'))||{}).length}catch(e){return 0}};
+const snOff=()=>{const a=SN.au;if(a){a.onended=a.onerror=null;a.pause()}if(SN.url){URL.revokeObjectURL(SN.url);SN.url=null}};
+function snPlay(b,at,run){const a=SN.au=SN.au||new Audio();snOff();SN.url=URL.createObjectURL(b);return new Promise(res=>{a.onended=()=>res(1);a.onerror=()=>res(0);SN.stop=()=>res(2);a.src=SN.url;if(at)a.currentTime=at;a.defaultPlaybackRate=a.playbackRate=P.rt||1;a.play().then(()=>{if(RD.run!=run)a.pause()},()=>res(RD.run==run?0:2))})}
+if('mediaSession'in navigator)try{for(const [k,f] of[['play',()=>RD.on&&RD.pause&&rdAct('p')],['pause',()=>RD.on&&!RD.pause&&rdAct('p')],['nexttrack',()=>RD.on&&RD.i<RD.L.length-1&&rdGo(RD.L,RD.i+1)],['previoustrack',()=>RD.on&&rdGo(RD.L,Math.max(0,RD.i-1))]])navigator.mediaSession.setActionHandler(k,f)}catch(e){}
+function voSet(){const A=snHas(),on=A&&P.ai!==0;if(!RD.dev&&!A)return'';const L=koV(),m=on?null:myV();if(A)return `<section class="pn sets" style="display:block"><b>읽어 주는 목소리</b><p class="s">AI 목소리는 소리를 넣은 단원 ${A}개에서 나옵니다. 없는 곳은 기기 목소리로 읽습니다.</p><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="chip" data-vo="ai" aria-pressed="${!!on}">${on?'✓ ':''}AI 목소리</button>${L.map((v,i)=>`<button class="chip" data-vo="${i}" aria-pressed="${v==m}">${v==m?'✓ ':''}${vName(v,i)}</button>`).join('')}</div></section>`;return `<section class="pn sets" style="display:block"><b>읽어 주는 목소리</b><p class="s">${L.length>1?'누르면 그 목소리로 한 문장을 들려주고, 그대로 정해집니다.':L.length?'이 기기에는 한국어 목소리가 하나뿐입니다. 휴대폰 설정의 「글자 읽어주기(TTS)」에서 다른 엔진으로 바꾸거나 음성을 더 받으면 바뀝니다.':'이 기기에서 한국어 목소리를 찾지 못했습니다.'}</p><div class="row" style="margin-top:10px;flex-wrap:wrap">${L.map((v,i)=>`<button class="chip" data-vo="${i}" aria-pressed="${v==m}">${v==m?'✓ ':''}${vName(v,i)}</button>`).join('')}</div></section>`}
+function voTry(i){if(i=='ai'){P.ai=1;ui();rdStop();toast('AI 목소리로 읽습니다');return draw(true)}const v=koV()[+i];if(!v)return;P.vo=v.voiceURI;if(snHas())P.ai=0;ui();rdStop();const u=new SpeechSynthesisUtterance('사용자는 근로자를 정당한 이유 없이 해고하지 못한다.');u.lang='ko-KR';u.voice=v;u.rate=P.rt||1;RD.u=u;speechSynthesis.speak(u);draw(true)}
 if(RD.dev)try{speechSynthesis.getVoices();speechSynthesis.addEventListener('voiceschanged',()=>{if(V.k=='set'&&!ad&&!DK)draw(true)})}catch(e){}
 function RDm(sc){const b=$('#rdbar');document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'));if(!RD.on){b.hidden=true;return}
  if(!RD.L.some(l=>document.querySelector(`#m [data-rp="${l.id}"]`)))return rdStop();
  const id=RD.L[RD.i]?.id,e=id&&document.querySelector(`#m [data-rp="${id}"]`);
  if(e){e.classList.add('now');if(sc){const a=e.getBoundingClientRect(),r=$('#m').getBoundingClientRect();if(a.top<r.top+10||a.bottom>r.bottom-20)$('#m').scrollTop+=a.top-r.top-r.height*.2}}
  b.hidden=false;b.innerHTML=`<button class="chip" data-ra="p">${RD.pause?'이어서 듣기':'잠깐 멈춤'}</button><button class="chip" data-ra="r" aria-label="읽는 빠르기">${P.rt||1}배</button><span class="s sp">${Math.min(RD.i+1,RD.L.length)}/${RD.L.length}</span><button class="chip" data-ra="x">그만 듣기</button>`}
-function rdStop(){RD.run++;RD.on=false;RD.pause=false;try{RD.t?.stop()}catch(e){}try{RD.dev&&speechSynthesis.cancel()}catch(e){}$('#rdbar').hidden=true;document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'))}
-function rdGo(L,i,s=0){rdStop();RD.L=L;RD.i=i;RD.s=s;RD.on=true;RDm(1);const r=RD.run;setTimeout(()=>RD.on&&RD.run==r&&rdRun(),80)}
+function rdStop(){RD.run++;snOff();RD.on=false;RD.pause=false;try{RD.t?.stop()}catch(e){}try{RD.dev&&speechSynthesis.cancel()}catch(e){}$('#rdbar').hidden=true;document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'))}
+function rdGo(L,i,s=0){rdStop();RD.L=L;RD.i=i;RD.s=s;RD.at=0;RD.on=true;RDm(1);const r=RD.run;setTimeout(()=>RD.on&&RD.run==r&&rdRun(),80)}
 function rdStart(bs){const L=bs.flatMap(b=>RG[b]).filter(([p,i])=>TX[p]?.[i]).map(([p,i])=>({id:p+':'+i,text:TX[p][i]}));L.length?rdGo(L,0):toast('읽을 글이 없습니다')}
-async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD.on&&RD.run==run;
+async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD.on&&RD.run==run;const K=P.ai===0?null:await snLoad();if(!live())return;
  while(live()&&RD.i<RD.L.length){
+  const z=K&&K.a[RD.L[RD.i].id];
+  if(z){const at=RD.at||0;RD.at=0;RD.sn=1;const ok=await snPlay(K.b.slice(z[0],z[0]+z[1],'audio/ogg'),at,run);if(!live())return;if(!ok){delete K.a[RD.L[RD.i].id];continue}RD.i++;await new Promise(r=>setTimeout(r,260/(P.rt||1)));if(!live())return;if(RD.i<RD.L.length)RDm(1);continue}
+  RD.sn=0;
   if(RD.t&&!RD.bad){let n=0,c=0;const from=RD.i,B=[];while(from+n<RD.L.length&&(n==0||c+RD.L[from+n].text.length<1700)){c+=RD.L[from+n].text.length;B.push({text:RD.L[from+n].text,id:RD.L[from+n].id});n++}
    try{await RD.t.speak(B,{language:'ko',rate:P.rt||1});if(!live())return;RD.i=from+n}
    catch(e){if(!live())return;const k=e&&e.code;if(/stopped|replaced|time_limit/.test(k||''))return rdStop();if(k=='busy'){rdStop();return toast('말로 입력하는 중에는 읽을 수 없습니다')}
@@ -175,9 +185,9 @@ async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD
   if(live()&&RD.i<RD.L.length)RDm(1)}
  if(live()){rdStop();toast('다 읽었습니다')}}
 function rdAct(a){const T=RD.t&&!RD.bad;if(a=='x')return rdStop();
- if(a=='p'&&!T){if(RD.pause)return rdGo(RD.L,RD.i,RD.s);RD.pause=true;RD.run++;try{speechSynthesis.cancel()}catch(e){}return RDm()}
+ if(a=='p'&&!T){if(RD.pause){const at=RD.at;rdGo(RD.L,RD.i,RD.s);RD.at=at;return}if(RD.sn&&SN.au)RD.at=Math.max(0,SN.au.currentTime-.4);snOff();RD.pause=true;RD.run++;try{speechSynthesis.cancel()}catch(e){}return RDm()}
  if(a=='p'){RD.pause=!RD.pause;try{RD.pause?RD.t.pause():RD.t.resume()}catch(e){}return RDm()}
- P.rt=RT[(RT.indexOf(P.rt||1)+1)%4];ui();if(T){try{RD.t.setRate(P.rt)}catch(e){}RDm()}else if(RD.pause)RDm();else rdGo(RD.L,RD.i,RD.s)}
+ P.rt=RT[(RT.indexOf(P.rt||1)+1)%4];ui();if(T){try{RD.t.setRate(P.rt)}catch(e){}RDm()}else if(RD.pause)RDm();else if(RD.sn&&SN.au){SN.au.defaultPlaybackRate=SN.au.playbackRate=P.rt;RDm()}else rdGo(RD.L,RD.i,RD.s)}
 let LX=null;
 /* items=[{n:목차,b:[구역]}] */
 function items(ns){const seen=new Set();return ns.map(n=>({n,b:n.b.filter(b=>!seen.has(b)&&seen.add(b))})).filter(x=>x.b.length)}
@@ -327,7 +337,7 @@ document.addEventListener('click',e=>{const t=e.target;
  if(b.classList.contains('bk')){b.classList.toggle('o');return snd(b.classList.contains('o')?'pop':'hide')}
  if(d.bl){if(V.k=='lx'||(V.k=='step'&&LX)){const X=LX;if(!X||!X.m||X.pk!=null||!X.q.includes(d.bl)||X.op.has(d.bl))return;if(X.see){const c=curB();judge(c,true);X.q.shift();X.see=0}const k=X.q.indexOf(d.bl);X.q=[...X.q.slice(k),...X.q.slice(0,k)];X.op4=null;if(X.m==2)return ACT.lsee();snd('tap');return learn(true)}const on=OPN.has(d.bl);on?OPN.delete(d.bl):OPN.add(d.bl);document.querySelectorAll(`[data-bl="${CSS.escape(d.bl)}"]`).forEach(e=>e.classList.toggle('op',!on));return snd(on?'hide':'pop')}
  if(d.pk!=null)return pickOp(d.pk);if(d.lk!=null){const c=curB(),k=d.lk=='1';judge(c,k);return adv(c,k)}if(d.lm!=null){snd('tap');LX.m=+d.lm;loadIt();keepL();return learn()}
- if(b.id=='fz'&&+P.pv&&$('.pv')){P.pz=[1,1.4,1.8,2.3][([1,1.4,1.8,2.3].indexOf(P.pz)+1)%4];P.pzs=1;ui();fz();return snd('tap')}if(b.id=='fz'){const Z=[.9,1,1.15,1.3];P.z=Z[(Z.indexOf(P.z)+1)%4];ui();fz();return snd('tap')}if(d.vo!=null)return voTry(+d.vo);if(b.id=='so'||d.so!=null){P.snd=!P.snd;ui();if(d.so!=null)draw(true);nav();return snd('ok',3)}if(d.o)return open||answer(d.o);if(d.v)return grade(d.v);if(d.k!=null){DK.op.add(+d.k);snd('pop');return draw()}
+ if(b.id=='fz'&&+P.pv&&$('.pv')){P.pz=[1,1.4,1.8,2.3][([1,1.4,1.8,2.3].indexOf(P.pz)+1)%4];P.pzs=1;ui();fz();return snd('tap')}if(b.id=='fz'){const Z=[.9,1,1.15,1.3];P.z=Z[(Z.indexOf(P.z)+1)%4];ui();fz();return snd('tap')}if(d.vo!=null)return voTry(d.vo);if(b.id=='so'||d.so!=null){P.snd=!P.snd;ui();if(d.so!=null)draw(true);nav();return snd('ok',3)}if(d.o)return open||answer(d.o);if(d.v)return grade(d.v);if(d.k!=null){DK.op.add(+d.k);snd('pop');return draw()}
  if(d.a!='next'&&!d.ra&&d.rd==null)snd('tap');
  if(d.mk!=null)return edit('d',+d.mk);if(d.od){T='dm';SD=true;OP.add(d.od);ref(null);draw();return document.querySelector(`[data-d="${d.od}"]`)?.scrollIntoView({block:'center'})}
  if(b.id=='xb')return ref(null);if(b.id=='zb')return $('#ref .zoom').classList.toggle('big');

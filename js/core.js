@@ -26,11 +26,16 @@ const Books={
  /* 교재 목록은 기기에 적어 두고, 교재를 넣거나 맞출 때만 다시 훑는다(파일이 3천 개가 넘어 매번 훑으면 느리다) */
  async list(all){if(!all)try{const L=JSON.parse(ls.get('cpla1:units'));if(L?.length)return L.map(neat)}catch(e){}const R=await Books.scan();ls.set('cpla1:units',JSON.stringify(R));return R.map(neat)},
  async scan(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(await(await c.match(r)).json())}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
- async add(blob,prog){await zipLib();ls.del('cpla1:units');const z=await JSZip.loadAsync(blob),F=Object.keys(z.files).filter(n=>!z.files[n].dir&&/^u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」로 시작하는 zip 파일을 골라 주세요');
+ async add(blob,prog){await zipLib();const S0=ls.get('cpla1:snd');ls.del('cpla1:units');const z=await JSZip.loadAsync(blob),F=Object.keys(z.files).filter(n=>!z.files[n].dir&&/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
   const c=await caches.open(CFG.CACHE),T={js:'text/javascript; charset=utf-8',json:'application/json',jpg:'image/jpeg',png:'image/png',webp:'image/webp'};let i=0;
   for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await z.files[n].async('arraybuffer'),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
   if(z.files['backup.json']){const b=JSON.parse(await z.files['backup.json'].async('string'));if(b.app=='cpla1')await absorb(b.units||{})}
+  const SM=M.filter(n=>n[0]=='s');if(SM.length){const o=S0?JSON.parse(S0):await Books.snd(1);for(const n of SM)o[n.slice(2,-5)]=JSON.parse(await z.files[n].async('string')).v;ls.set('cpla1:snd',JSON.stringify(o))}
   try{await navigator.storage?.persist?.()}catch(e){}return M.length},
+ /* AI 목소리 묶음: s/<단원>.json(문단 자리) + s/<단원>.bin(소리). 있는 것 목록은 cpla1:snd */
+ async snd(all){if(!all)try{const o=JSON.parse(ls.get('cpla1:snd'));if(o)return o}catch(e){}const c=await caches.open(CFG.CACHE),o={};for(const r of await c.keys()){const m=r.url.startsWith(BASE)&&r.url.slice(BASE.length).match(/^s\/([a-z0-9-]+)\.json$/);if(m)try{o[m[1]]=(await(await c.match(r)).json()).v}catch(e){}}ls.set('cpla1:snd',JSON.stringify(o));return o},
+ async sound(id){const c=await caches.open(CFG.CACHE),j=await c.match(BASE+'s/'+id+'.json'),b=await c.match(BASE+'s/'+id+'.bin');return j&&b?{a:(await j.json()).a,b:await b.blob()}:null},
+ async sndZip(id){await zipLib();const c=await caches.open(CFG.CACHE),z=new JSZip();for(const x of['bin','json']){const r=await c.match(`${BASE}s/${id}.${x}`);if(!r)throw new Error('소리 파일이 없습니다');z.file(`s/${id}.${x}`,await r.arrayBuffer())}return z.generateAsync({type:'blob',compression:'STORE'})},
  async zip(id){await zipLib();const c=await caches.open(CFG.CACHE),z=new JSZip();for(const r of await c.keys())if(r.url.startsWith(BASE+'u/'+id+'/'))z.file(r.url.slice(BASE.length),await(await c.match(r)).arrayBuffer());return z.generateAsync({type:'blob',compression:'STORE'})}};
 /* ---- 구글드라이브: 이 앱이 만든 파일만 다룬다 ---- */
 const err=(m,c)=>Object.assign(new Error(m),{code:c});let TC,TW;
@@ -55,13 +60,15 @@ const paint=()=>{const e=document.querySelector('#sv2'),s=status();if(e){e.textC
 const line=()=>busy?'드라이브에 저장하는 중':!Drive.tok()?(Drive.used()?'기록은 기기에 저장되고 있습니다. 드라이브 연결이 끝났으니 다시 눌러 주세요.':'기록은 이 기기에만 저장됩니다. 연결하면 드라이브에도 저장됩니다.'):bad?'드라이브에 저장하지 못했습니다: '+bad:'드라이브에 저장됨'+(last?' '+new Date(last).toTimeString().slice(0,5):'');
 addEventListener('online',()=>dirty&&sync());document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='hidden'?dirty:Drive.tok())sync()});setInterval(paint,60000);
 /* 교재 묶음을 드라이브와 맞춘다: 한쪽에만 있거나 더 새것이면 옮긴다. 지우지 않는다 */
-const bookPlan=async()=>{const F=await Drive.files(),L=await Books.list(1),R={};for(const f of F){const m=f.name.match(/^교재_(.+)_v(\d+)\.zip$/);if(m&&f.size!=='0'&&!(R[m[1]]?.v>=+m[2]))R[m[1]]={v:+m[2],f}}
- return{L,R,up:L.filter(u=>!(R[u.id]?.v>=u.ver)),dn:Object.keys(R).filter(id=>{const u=L.find(u=>u.id==id);return!u||u.ver<R[id].v})}};
+const bookPlan=async()=>{const F=await Drive.files(),L=await Books.list(1),R={},S=await Books.snd(1),T={};for(const f of F){const k=f.name.match(/^소리_(.+)_v(\d+)\.zip$/);if(k&&f.size!=='0'&&!(T[k[1]]?.v>=+k[2]))T[k[1]]={v:+k[2],f};const m=f.name.match(/^교재_(.+)_v(\d+)\.zip$/);if(m&&f.size!=='0'&&!(R[m[1]]?.v>=+m[2]))R[m[1]]={v:+m[2],f}}
+ return{L,R,T,su:Object.keys(S).filter(id=>!(T[id]?.v>=S[id])),sd:Object.keys(T).filter(id=>!(S[id]>=T[id].v)),up:L.filter(u=>!(R[u.id]?.v>=u.ver)),dn:Object.keys(R).filter(id=>{const u=L.find(u=>u.id==id);return!u||u.ver<R[id].v})}};
 const again=async f=>{for(let k=0;;k++)try{return await f()}catch(e){if(k>2||e.code=='auth'||e.name=='QuotaExceededError')throw e;await new Promise(r=>setTimeout(r,1500*(k+1)))}};
 async function syncBooks(say){let wl=null;const awake=async()=>{try{if(document.visibilityState=='visible')wl=await navigator.wakeLock?.request('screen')}catch(e){}};document.addEventListener('visibilitychange',awake);awake();let up=0,dn=0,A=0;
- try{const P=await bookPlan();A=P.up.length+P.dn.length;
+ try{const P=await bookPlan();A=P.up.length+P.dn.length+P.su.length+P.sd.length;let k=0;
   for(const u of P.up){say(`드라이브에 보관하는 중 ${up+1}/${P.up.length} · ${u.title}. 끝날 때까지 화면을 켜 두세요`);await again(async()=>Drive.save(`교재_${u.id}_v${u.ver}.zip`,await Books.zip(u.id),'application/zip'));up++}
   for(const id of P.dn){say(`드라이브에서 받는 중 ${dn+1}/${P.dn.length}. 끝날 때까지 이 화면을 켜 두세요`);await again(async()=>Books.add(await(await Drive.read(P.R[id].f.id)).blob()));dn++}
+  for(const id of P.su){say(`읽어 주는 소리를 드라이브에 보관하는 중 ${++k}/${P.su.length}. 끝날 때까지 화면을 켜 두세요`);await again(async()=>Drive.save(`소리_${id}_v${(await Books.snd())[id]}.zip`,await Books.sndZip(id),'application/zip'));up++}k=0;
+  for(const id of P.sd){say(`읽어 주는 소리를 드라이브에서 받는 중 ${++k}/${P.sd.length}. 끝날 때까지 이 화면을 켜 두세요`);await again(async()=>Books.add(await(await Drive.read(P.T[id].f.id)).blob()));dn++}
   return{up,dn,no:!P.L.length&&!Object.keys(P.R).length}}
  catch(e){throw err(`${up+dn}/${A}개까지 하고 멈췄습니다(${e.message}). ${e.code=='auth'?'드라이브를 다시 연결한 뒤 ':''}다시 누르면 이어서 합니다`,e.code)}
  finally{document.removeEventListener('visibilitychange',awake);try{await wl?.release()}catch(e){}}}
