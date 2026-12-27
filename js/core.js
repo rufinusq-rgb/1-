@@ -103,5 +103,5 @@ async function boot(){let U=[];try{const N='serviceWorker'in navigator?navigator
   U=await Books.list()}catch(e){return boot0('이 브라우저에서는 교재를 저장할 수 없습니다. 크롬이나 삼성 인터넷에서 열어 주세요.')}
  if(!U.length){boot0();if(Drive.tok())bookPlan().then(P=>P.dn.length&&msg(`드라이브에 교재 ${P.dn.length}단원이 있습니다. 「드라이브에서 교재 받기」를 누르세요`),()=>{});return}const c=U.find(u=>u.id==ls.get('cpla1:cur'))||U[0];window.CPLA.units=U;window.CPLA.cur=c.id;
  try{for(const f of c.files)await load(`u/${c.id}/${f}?v=${c.ver}`);await load('app.js');sessionStorage.removeItem('cpla1:re')}catch(e){ls.del('cpla1:units');if(!sessionStorage.getItem('cpla1:re')){sessionStorage.setItem('cpla1:re','1');return location.reload()}return boot0(`「${c.title}」을 열지 못했습니다. 교재 묶음을 다시 넣어 주세요.`)}if(Drive.tok())sync()}
-window.CPLA={VER:17,CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
+window.CPLA={VER:18,CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
 })();
