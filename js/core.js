@@ -33,11 +33,13 @@ const Books={
  /* 교재 목록은 기기에 적어 두고, 교재를 넣거나 맞출 때만 다시 훑는다(파일이 3천 개가 넘어 매번 훑으면 느리다) */
  async list(all){if(!all)try{const L=JSON.parse(ls.get('cpla1:units'));if(L?.length)return L.map(neat)}catch(e){}const R=await Books.scan();ls.set('cpla1:units',JSON.stringify(R));return R.map(neat)},
  async scan(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(await(await c.match(r)).json())}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
- async add(blob,prog){const S0=ls.get('cpla1:snd');ls.del('cpla1:units');const z=await unz(blob),F=Object.keys(z).filter(n=>/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
+ async add(blob,prog){const S0=ls.get('cpla1:snd'),U0=ls.get('cpla1:units');ls.del('cpla1:units');const z=await unz(blob),F=Object.keys(z).filter(n=>/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
   const c=await caches.open(CFG.CACHE),T={js:'text/javascript; charset=utf-8',json:'application/json',jpg:'image/jpeg',png:'image/png',webp:'image/webp'};let i=0;
   for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await(await z[n]()).arrayBuffer(),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
   if(z['backup.json']){const b=JSON.parse(await(await z['backup.json']()).text());if(b.app=='cpla1')await absorb(b.units||{})}
   const SM=M.filter(n=>n[0]=='s');if(SM.length){const o=S0?JSON.parse(S0):await Books.snd(1);for(const n of SM)o[n.slice(2,-5)]=JSON.parse(await(await z[n]()).text()).v;ls.set('cpla1:snd',JSON.stringify(o))}
+  /* 넣은 단원만 목록에 고쳐 적는다. 중간에 끊기면 목록이 없으니 다음에 전부 훑는다 */
+  try{const L=JSON.parse(U0);if(L?.length){for(const n of M)if(n[0]=='u'){const m=JSON.parse(await(await z[n]()).text()),i=L.findIndex(u=>u.id==m.id);i<0?L.push(m):L[i]=m}ls.set('cpla1:units',JSON.stringify(L.sort((a,b)=>(a.ord||0)-(b.ord||0))))}}catch(e){}
   try{await navigator.storage?.persist?.()}catch(e){}return{u:M.length-SM.length,s:SM.length}},
  /* AI 목소리 묶음: s/<단원>.json(문단 자리) + s/<단원>.bin(소리). 있는 것 목록은 cpla1:snd */
  async snd(all){if(!all)try{const o=JSON.parse(ls.get('cpla1:snd'));if(o)return o}catch(e){}const c=await caches.open(CFG.CACHE),o={};for(const r of await c.keys()){const m=r.url.startsWith(BASE)&&r.url.slice(BASE.length).match(/^s\/([a-z0-9-]+)\.json$/);if(m)try{o[m[1]]=(await(await c.match(r)).json()).v}catch(e){}}ls.set('cpla1:snd',JSON.stringify(o));return o},
@@ -103,5 +105,5 @@ async function boot(){let U=[];try{const N='serviceWorker'in navigator?navigator
   U=await Books.list()}catch(e){return boot0('이 브라우저에서는 교재를 저장할 수 없습니다. 크롬이나 삼성 인터넷에서 열어 주세요.')}
  if(!U.length){boot0();if(Drive.tok())bookPlan().then(P=>P.dn.length&&msg(`드라이브에 교재 ${P.dn.length}단원이 있습니다. 「드라이브에서 교재 받기」를 누르세요`),()=>{});return}const c=U.find(u=>u.id==ls.get('cpla1:cur'))||U[0];window.CPLA.units=U;window.CPLA.cur=c.id;
  try{for(const f of c.files)await load(`u/${c.id}/${f}?v=${c.ver}`);await load('app.js');sessionStorage.removeItem('cpla1:re')}catch(e){ls.del('cpla1:units');if(!sessionStorage.getItem('cpla1:re')){sessionStorage.setItem('cpla1:re','1');return location.reload()}return boot0(`「${c.title}」을 열지 못했습니다. 교재 묶음을 다시 넣어 주세요.`)}if(Drive.tok())sync()}
-window.CPLA={VER:22,CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
+window.CPLA={VER:23,CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
 })();
