@@ -35,7 +35,7 @@ const Books={
  async scan(){const c=await caches.open(CFG.CACHE),o=[];for(const r of await c.keys()){if(!r.url.startsWith(BASE)||!/\/u\/[^/]+\/meta\.json$/.test(r.url))continue;try{o.push(await(await c.match(r)).json())}catch(e){}}return o.sort((a,b)=>(a.ord||0)-(b.ord||0))},
  async add(blob,prog){const S0=ls.get('cpla1:snd');ls.del('cpla1:units');const z=await unz(blob),F=Object.keys(z).filter(n=>/^(u\/[a-z0-9-]+\/[A-Za-z0-9_./-]+|s\/[a-z0-9-]+\.(json|bin))$/.test(n)&&!n.includes('..')),M=F.filter(n=>/meta\.json$|^s\/.+\.json$/.test(n));if(!M.length)throw new Error('교재 묶음 파일이 아닙니다. 「교재_」나 「소리_」로 시작하는 zip 파일을 골라 주세요');
   const c=await caches.open(CFG.CACHE),T={js:'text/javascript; charset=utf-8',json:'application/json',jpg:'image/jpeg',png:'image/png',webp:'image/webp'};let i=0;
-  for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await z[n](),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
+  for(const n of[...F.filter(n=>!M.includes(n)),...M]){await c.put(BASE+n,new Response(await(await z[n]()).arrayBuffer(),{headers:{'Content-Type':T[n.split('.').pop()]||'application/octet-stream'}}));if(prog&&(++i%5==0||i==F.length))prog(i,F.length)}
   if(z['backup.json']){const b=JSON.parse(await(await z['backup.json']()).text());if(b.app=='cpla1')await absorb(b.units||{})}
   const SM=M.filter(n=>n[0]=='s');if(SM.length){const o=S0?JSON.parse(S0):await Books.snd(1);for(const n of SM)o[n.slice(2,-5)]=JSON.parse(await(await z[n]()).text()).v;ls.set('cpla1:snd',JSON.stringify(o))}
   try{await navigator.storage?.persist?.()}catch(e){}return{u:M.length-SM.length,s:SM.length}},
@@ -76,7 +76,7 @@ async function syncBooks(say){let wl=null;const awake=async()=>{try{if(document.
   for(const id of P.dn){say(`드라이브에서 받는 중 ${dn+1}/${P.dn.length}. 끝날 때까지 이 화면을 켜 두세요`);await again(async()=>Books.add(await(await Drive.read(P.R[id].f.id)).blob()));dn++}
   for(const id of P.su){say(`읽어 주는 소리를 드라이브에 보관하는 중 ${++k}/${P.su.length}. 끝날 때까지 화면을 켜 두세요`);await again(async()=>Drive.save(`소리_${id}_v${(await Books.snd())[id]}.zip`,await Books.sndZip(id),'application/zip'));up++}k=0;
   for(const id of P.sd){say(`읽어 주는 소리를 드라이브에서 받는 중 ${++k}/${P.sd.length}. 끝날 때까지 이 화면을 켜 두세요`);await again(async()=>Books.add(await(await Drive.read(P.T[id].f.id)).blob()));dn++}
-  return{up,dn,no:!P.L.length&&!Object.keys(P.R).length}}
+  return{up,dn,ns:!P.L.length?0:!Object.keys(await Books.snd()).length&&!Object.keys(P.T).length,no:!P.L.length&&!Object.keys(P.R).length}}
  catch(e){throw err(`${up+dn}/${A}개까지 하고 멈췄습니다(${e.message}). ${e.code=='auth'?'드라이브를 다시 연결한 뒤 ':''}다시 누르면 이어서 합니다`,e.code)}
  finally{document.removeEventListener('visibilitychange',awake);try{await wl?.release()}catch(e){}}}
 /* ---- 앱에 보여 줄 묶음 ---- */
@@ -88,7 +88,7 @@ async function conn(){try{if(!Drive.tok())await Drive.connect();const o=await sy
 document.addEventListener('click',async e=>{if(e.target.closest('#sv2')){e.stopPropagation();return conn()}const b=e.target.closest('[data-cp]');if(!b)return;e.stopPropagation();const k=b.dataset.cp;
  if(k=='book')return pick();if(k=='conn'){if(await conn()&&document.querySelector('#wel')){boot0();try{const r=await syncBooks(msg);if(r.dn)return location.reload();msg('드라이브에 보관된 교재가 없습니다. 교재 묶음 파일을 넣어 주세요')}catch(x){msg(x.message)}}return}
  if(k=='out'){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({app:'cpla1',v:1,saved:new Date().toISOString(),units:await localAll()})],{type:'application/json'}));a.download='노무사1차_기록.json';a.click();return setTimeout(()=>URL.revokeObjectURL(a.href),4000)}
- if(k=='books'){b.disabled=true;try{const r=await syncBooks(msg);msg(r.up||r.dn?`다 끝났습니다. 보관 ${r.up}개, 받기 ${r.dn}개`:r.no?'이 기기에도 드라이브에도 교재가 없습니다. 「교재 넣기」로 zip을 넣거나, 교재가 있는 기기에서 같은 구글 계정으로 「교재를 드라이브와 맞추기」를 먼저 눌러 주세요':'다 맞춰져 있습니다. 이 기기와 드라이브의 교재가 같습니다');if(r.dn)setTimeout(()=>location.reload(),600)}catch(x){msg(x.message)}b.disabled=false}},true);
+ if(k=='books'){b.disabled=true;try{const r=await syncBooks(msg);msg(r.up||r.dn?`다 끝났습니다. 보관 ${r.up}개, 받기 ${r.dn}개`:r.no?'이 기기에도 드라이브에도 교재가 없습니다. 「교재 넣기」로 zip을 넣거나, 교재가 있는 기기에서 같은 구글 계정으로 「교재를 드라이브와 맞추기」를 먼저 눌러 주세요':r.ns?'교재는 다 맞춰져 있습니다. AI 소리는 이 기기에도 드라이브에도 없습니다. 「소리_전체.zip」을 한 기기에서 「교재 넣기」로 넣은 뒤, 그 기기에서 이 버튼을 눌러야 드라이브로 옮겨집니다':'다 맞춰져 있습니다. 이 기기와 드라이브의 교재와 소리가 같습니다');if(r.dn)setTimeout(()=>location.reload(),600)}catch(x){msg(x.message)}b.disabled=false}},true);
 /* ---- 화면 코드가 쓰는 db ---- */
 const snap=v=>({exists:!!v,data:()=>v&&JSON.parse(JSON.stringify(v)),metadata:{}});
 const db={doc:p=>({onSnapshot(f){const id=p.replace(/^progress\//,'');(subs[id]=subs[id]||[]).push(f);get(p).then(v=>f(snap(v)),()=>f(snap(null)))},async set(v){if(p.startsWith('backup/'))return;await put(p,merge(await get(p),v));dirty=true;paint();later()}})};
@@ -103,5 +103,5 @@ async function boot(){let U=[];try{const N='serviceWorker'in navigator?navigator
   U=await Books.list()}catch(e){return boot0('이 브라우저에서는 교재를 저장할 수 없습니다. 크롬이나 삼성 인터넷에서 열어 주세요.')}
  if(!U.length){boot0();if(Drive.tok())bookPlan().then(P=>P.dn.length&&msg(`드라이브에 교재 ${P.dn.length}단원이 있습니다. 「드라이브에서 교재 받기」를 누르세요`),()=>{});return}const c=U.find(u=>u.id==ls.get('cpla1:cur'))||U[0];window.CPLA.units=U;window.CPLA.cur=c.id;
  try{for(const f of c.files)await load(`u/${c.id}/${f}?v=${c.ver}`);await load('app.js');sessionStorage.removeItem('cpla1:re')}catch(e){ls.del('cpla1:units');if(!sessionStorage.getItem('cpla1:re')){sessionStorage.setItem('cpla1:re','1');return location.reload()}return boot0(`「${c.title}」을 열지 못했습니다. 교재 묶음을 다시 넣어 주세요.`)}if(Drive.tok())sync()}
-window.CPLA={CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
+window.CPLA={VER:16,CFG,Books,Drive,sync,panel,status,merge,localAll,absorb,units:[]};boot();
 })();
