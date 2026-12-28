@@ -4,7 +4,10 @@ const toast=m=>{const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(
 /* ---- 소리: 파일 없이 만들어 냄 ---- */
 let AC=null;const tone=(f,at,d,v=.09,type='sine',to)=>{const o=AC.createOscillator(),g=AC.createGain(),t=AC.currentTime+at;o.type=type;o.frequency.setValueAtTime(f,t);if(to)o.frequency.exponentialRampToValueAtTime(to,t+d);g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(v,t+.012);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g).connect(AC.destination);o.start(t);o.stop(t+d+.02)};
 const PENTA=[523,587,659,784,880,1047,1175,1319,1568];
-function snd(k,n=1){if(!P.snd)return;try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();if(AC.state=='suspended')AC.resume();
+/* 아이폰은 앱을 나갔다 오면 쓰던 소리 통로가 막힌 채로 남는다: 나갈 때 닫고, 돌아와 처음 누를 때 새로 연다 */
+const acOff=()=>{const a=AC;AC=null;try{a&&a.close().catch(()=>{})}catch(e){}};
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='hidden'){acOff();rdKeep()}else rdWake()});addEventListener('pagehide',()=>{acOff();rdKeep()});addEventListener('pageshow',e=>e.persisted&&acOff());
+function snd(k,n=1){if(!P.snd)return;try{if(AC&&/closed|interrupted/.test(AC.state))acOff();AC=AC||new(window.AudioContext||window.webkitAudioContext)();if(AC.state!='running')AC.resume();
  if(k=='tap')tone(660,0,.05,.045,'triangle');if(k=='pop')tone(420,0,.09,.09,'sine',880);if(k=='hide')tone(700,0,.08,.05,'sine',380);
  if(k=='ok'){const f=PENTA[Math.min(n-1,8)];tone(f,0,.12,.1);tone(f*1.5,.08,.22,.1)}if(k=='okb')tone(587,0,.1,.05);if(k=='ngb')tone(262,0,.14,.05);if(k=='combo')[0,1,2,3].forEach(i=>tone(784*[1,1.25,1.5,2][i],i*.06,.18,.09,'triangle'));
  if(k=='ng')tone(233,0,.24,.1,'triangle',150);if(k=='clear')[523,659,784,1047,1319].forEach((f,i)=>tone(f,i*.1,.35,.1,'triangle'));if(k=='grad')[1047,1319,1568,2093].forEach((f,i)=>tone(f,i*.07,.3,.07));
@@ -204,6 +207,12 @@ function RDm(sc){const b=$('#rdbar');document.querySelectorAll('#m .now').forEac
  b.hidden=false;b.innerHTML=`<button class="chip" data-ra="p">${RD.pause?'이어서 듣기':'잠깐 멈춤'}</button><button class="chip" data-ra="r" aria-label="읽는 빠르기">${P.rt||1}배</button><span class="s sp">${Math.min(RD.i+1,RD.L.length)}/${RD.L.length}</span><button class="chip" data-ra="x">그만 듣기</button>`}
 function rdStop(){RD.run++;snOff();RD.on=false;RD.pause=false;try{RD.t?.stop()}catch(e){}try{RD.dev&&speechSynthesis.cancel()}catch(e){}$('#rdbar').hidden=true;document.querySelectorAll('#m .now').forEach(e=>e.classList.remove('now'))}
 function rdGo(L,i,s=0){rdStop();RD.L=L;RD.i=i;RD.s=s;RD.at=0;RD.on=true;RDm(1);const r=RD.run;setTimeout(()=>RD.on&&RD.run==r&&rdRun(),80)}
+/* 듣던 자리: 앱이 꺼졌다 켜져도 「이어서 듣기」가 나오게 적어 둔다 */
+function rdKeep(){SN.opened=0;try{RD.on?localStorage.setItem('cpla1:rd',JSON.stringify({k:KEY,l:RD.L.map(l=>l.id),i:RD.i,s:RD.s||0,at:RD.pause?RD.at||0:RD.sn&&SN.au?Math.max(0,SN.au.currentTime-.4):0,ts:Date.now()})):localStorage.removeItem('cpla1:rd')}catch(e){}}
+function rdBack(){let o=null;try{o=JSON.parse(localStorage.getItem('cpla1:rd'));localStorage.removeItem('cpla1:rd')}catch(e){}if(!o||RD.on||!RD.ok||o.k!=KEY||Date.now()-o.ts>432e5)return;const L=o.l.map(id=>{const [p,i]=id.split(':');return{id,text:TX[p]?.[i]}}).filter(x=>x.text);if(L.length!=o.l.length||!L[o.i]||!document.querySelector(`#m [data-rp="${L[o.i].id}"]`))return;RD.L=L;RD.i=o.i;RD.s=o.s;RD.at=o.at;RD.on=RD.pause=true;RDm(1)}
+/* 돌아왔을 때 읽던 소리가 멎어 있으면 다시 잇고, 기기가 막으면 「이어서 듣기」로 바꿔 둔다 */
+function rdWake(){if(!RD.on||RD.pause||RD.t&&!RD.bad)return;const run=RD.run,mine=()=>RD.on&&!RD.pause&&RD.run==run;setTimeout(()=>{if(!mine())return;if(RD.sn){const a=SN.au;if(a&&a.paused&&!a.ended&&a.src)a.play().catch(()=>mine()&&rdAct('p'));return}
+ if(!RD.dev||!APL&&speechSynthesis.speaking&&!speechSynthesis.paused)return;RD.go=0;rdGo(RD.L,RD.i,RD.s);const r2=RD.run;setTimeout(()=>{if(RD.on&&!RD.pause&&!RD.go&&RD.run<=r2+1)rdAct('p')},2500)},500)}
 function rdStart(bs){snOpen();const L=bs.flatMap(b=>RG[b]).filter(([p,i])=>TX[p]?.[i]).map(([p,i])=>({id:p+':'+i,text:TX[p][i]}));L.length?rdGo(L,0):toast('읽을 글이 없습니다')}
 async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD.on&&RD.run==run;const K=P.ai===0?null:await snLoad();if(!live())return;
  while(live()&&RD.i<RD.L.length){
@@ -215,7 +224,7 @@ async function rdRun(){const run=++RD.run;RD.pause=false;RDm();const live=()=>RD
    catch(e){if(!live())return;const k=e&&e.code;if(/stopped|replaced|time_limit/.test(k||''))return rdStop();if(k=='busy'){rdStop();return toast('말로 입력하는 중에는 읽을 수 없습니다')}
     if(!RD.dev){rdStop();return toast(k=='rate_limited'?'잠시 뒤에 다시 눌러 주세요':'지금은 소리로 읽을 수 없습니다')}RD.bad=true}}
   else{const C=SAY.cut(SAY.say(RD.L[RD.i].text));RD.s=RD.s||0;
-   while(RD.s<C.length){const ok=await new Promise(res=>{const u=new SpeechSynthesisUtterance(C[RD.s]);u.lang='ko-KR';u.rate=P.rt||1;const v=myV();if(v)u.voice=v;u.onend=()=>res(1);u.onerror=()=>res(0);RD.u=u;speechSynthesis.speak(u)});if(!live())return;if(!ok){rdStop();return toast('이 기기에서는 소리로 읽을 수 없습니다')}RD.s++}
+   while(RD.s<C.length){const ok=await new Promise(res=>{const u=new SpeechSynthesisUtterance(C[RD.s]);u.lang='ko-KR';u.rate=P.rt||1;const v=myV();if(v)u.voice=v;u.onend=()=>res(1);u.onerror=()=>res(0);u.onstart=()=>{RD.go=RD.run};RD.u=u;speechSynthesis.speak(u)});if(!live())return;if(!ok){rdStop();return toast('이 기기에서는 소리로 읽을 수 없습니다')}RD.s++}
    RD.s=0;RD.i++}
   if(live()&&RD.i<RD.L.length)RDm(1)}
  if(live()){rdStop();toast('다 읽었습니다')}}
@@ -348,7 +357,7 @@ function task(skip){const o=S.lx,on=o&&PATH.find(n=>n.id==o.path);if(on&&!skip&&
  n=P1.filter(bdN).sort((a,b)=>nS(a.id).sq-nS(b.id).sq)[0];if(n&&sq-nS(n.id).sq>=2)return{t:'r',n};
  n=[...PATH].sort((a,b)=>nS(a.id).n-nS(b.id).n||a.i-b.i)[0];return{t:'c',n}}
 const tName=k=>k.t=='x'?k.g.g.t+' 섞어 풀기':(th(k.n)+' '+tOf(k.n)).trim(),tWhy=k=>k.go?(k.z||k.t=='x'?`하던 문제부터 이어집니다 (${Math.min(S.qz.i,S.qz.q.length)}/${S.qz.q.length})`:S.lx.m?`하던 ${['','고르기','떠올리기'][S.lx.m]}부터 이어집니다 (남은 칸 ${new Set(S.lx.q).size})`:'읽던 데서 이어집니다'):k.t=='q'?P.mx?'빈칸은 끝냈습니다. 새 문제와 앞에서 푼 문제가 섞여 나옵니다':'빈칸은 끝냈습니다. 방금 배운 범위의 문제만 나옵니다':k.t=='r'?`틀렸던 곳 ${bdN(k.n)}개가 남아서 다시 봅니다`:k.t=='x'?'이 부분을 다 돌아서 문제를 섞어 풉니다':UC.quiz?'시험지 순서대로 풉니다. 답을 고르면 바로 해설이 나옵니다':nS(k.n.id).n?`${nS(k.n.id).n+1}회독입니다. 읽기 없이 바로 떠올립니다`:`새로 배울 차례입니다. 읽기, 빈칸, 문제 순서로 이어집니다${P.mx&&PATH.some(n=>nS(n.id).n)?'. 문제에는 앞에서 배운 것도 섞입니다':''}`,tBtn=k=>k.go?'이어서 하기':({q:'문제 풀기',r:'다시 보기',x:'섞어 풀기'})[k.t]||(UC.quiz?'문제 풀기':nS(k.n.id).n?'떠올리기 시작':'시작하기');
-function run(k){if((k.t=='c'||k.t=='r')&&k.n&&!DUPB.has(k.n.id)){const o=lxFor(k.n.id,k.t=='r');if(o)setTimeout(()=>{if(LX&&LX.path==k.n.id){backL(o);learn()}})}ref(null);rdStop();DK=null;ED=null;open=null;SD=false;if(k.t=='x'&&S.qz&&S.qz.grp==k.g.g.i){ad=clone(S.qz);V={k:'step'};return draw()}if(k.t=='x'){const q=shuf(k.g.L.flatMap(n=>n.q).filter((q,i,A)=>A.indexOf(q)==i&&core(by(q)))).slice(0,20);ad={q,i:0,r:0,w:0,id:Date.now(),name:tName(k),grp:k.g.g.i,all:q.length,ws:[],rep:1};V={k:'step'};return draw()}
+function run(k){setTimeout(rdBack,120);if((k.t=='c'||k.t=='r')&&k.n&&!DUPB.has(k.n.id)){const o=lxFor(k.n.id,k.t=='r');if(o)setTimeout(()=>{if(LX&&LX.path==k.n.id){backL(o);learn()}})}ref(null);rdStop();DK=null;ED=null;open=null;SD=false;if(k.t=='x'&&S.qz&&S.qz.grp==k.g.g.i){ad=clone(S.qz);V={k:'step'};return draw()}if(k.t=='x'){const q=shuf(k.g.L.flatMap(n=>n.q).filter((q,i,A)=>A.indexOf(q)==i&&core(by(q)))).slice(0,20);ad={q,i:0,r:0,w:0,id:Date.now(),name:tName(k),grp:k.g.g.i,all:q.length,ws:[],rep:1};V={k:'step'};return draw()}
  const n=k.n;if(k.z)return quizN(n,k.t=='r');if(k.t=='q'||(k.t=='c'&&DUPB.has(n.id)))return quizN(n);
  if(k.t=='r'){const w=new Set(wkB(n).map(x=>x[0]));if(!w.size)return quizN(n,1);learnStart([{n,b:n.b.filter(b=>BL[b].some(x=>w.has(x[0])))}],{path:n.id,rv:1,only:w,lv:2,m:2,m0:2})}
  else{const o=nS(n.id);learnStart([{n,b:n.b}],{path:n.id,lv:o.n?2:1,m:o.n?2:0,m0:o.n?2:0})}V={k:'lx'};draw()}
