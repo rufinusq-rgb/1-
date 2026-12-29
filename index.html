@@ -49,6 +49,8 @@ h1,h2,h3,p{margin:0}h2{font-size:21px;line-height:1.35}
 .rg{width:30px;height:30px;flex:none!important;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:14px;font-weight:700;color:var(--on)}.rg.d{background:var(--ok);border-color:var(--ok)}.rg.h{border-color:var(--ok);background:linear-gradient(90deg,var(--ok) 50%,transparent 50%)}.rg.x{border-style:dashed}.mp{gap:10px;padding:9px 4px}.mp.now{background:var(--accs)}.mp .g{line-height:1.45}
 /* 교재 쪽 그대로 */
 .pv{overflow-x:auto;margin:6px -8px;background:#fff;border-radius:6px;box-shadow:0 0 0 1px var(--line)}.pvi{position:relative;overflow:hidden;width:calc(100%*var(--pz,1))}.pvi .pvc{position:absolute;inset:0;width:100%;height:100%;display:block}.pvx{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3}.pz{position:absolute;border-radius:4px}.pz.now{background:#ffd84a66}.pv .bl::after{inset:0}
+.svs{position:fixed;inset:0;z-index:99;background:#000c;display:grid;grid-template-rows:minmax(0,1fr) auto;gap:10px;padding:max(12px,env(safe-area-inset-top)) 12px max(16px,env(safe-area-inset-bottom))}.svs img{width:100%;height:100%;object-fit:contain}.svs div{display:grid;grid-template-columns:1fr 1fr;gap:8px}#sv{white-space:nowrap}
+#m,#m *,#dock,#dock *,#top,#top *,#nav,#nav *{touch-action:pan-x pan-y}#m.pin{overflow:hidden}#m.pin,#m.pin *{touch-action:none}
 /* 소리로 읽기 */
 #rdbar{background:var(--accs);border-top:1px solid var(--line);padding:6px 12px;display:flex;gap:6px;align-items:center}#rdbar .sp{text-align:center}.rdb{display:inline-flex;align-items:center;gap:5px;color:var(--acc);border-color:var(--acc)}.rdb svg{width:18px;height:18px}h2+.rdb{margin-top:8px}.pg.now{background:var(--hl)}
 /* 교재 원본 글씨 */
@@ -99,7 +101,7 @@ h1,h2,h3,p{margin:0}h2{font-size:21px;line-height:1.35}
 @media(max-width:760px){#so{display:none}#top h1{font-size:17px}#pg{font-size:12px}}
 .sets{display:flex;align-items:center;gap:12px}
 </style>
-<div id="app"><div id="top"><button id="bk" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button><h1 id="ttl"></h1><div id="pg"></div><button class="chip" id="fz" aria-label="글씨 크기 바꾸기">가</button><button id="so" aria-label="소리"></button><button id="gear">설정</button></div>
+<div id="app"><div id="top"><button id="bk" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button><h1 id="ttl"></h1><div id="pg"></div><button class="chip" id="sv" hidden aria-label="이 쪽 필기노트 사진 저장">쪽 저장</button><button class="chip" id="fz" aria-label="글씨 크기 바꾸기">가</button><button id="so" aria-label="소리"></button><button id="gear">설정</button></div>
 <div id="body"><aside id="side"><div id="tree"></div></aside><div id="mid"><main id="m"></main><div id="rdbar" hidden></div><div id="dock" hidden></div></div><aside id="ref" hidden></aside></div>
 <nav id="nav" aria-label="메뉴"></nav></div><div id="veil"></div><div id="toast" hidden role="status"></div>
 <script src="js/core.js"></script>
